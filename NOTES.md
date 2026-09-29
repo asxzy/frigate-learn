@@ -6,8 +6,9 @@ Last updated: 2026-09-15
 ## What This Project Is
 
 Active-learning / auto-training pipeline for a Frigate NVR (0.18.x) deployment.
-Collects real camera data over Frigate HTTP API, verifies detections with a VLM,
-builds frozen YOLO dataset versions, fine-tunes small detector candidates,
+Collects real camera data over Frigate HTTP API, curates the stored detections
+with a SAM + blind-VLM audit (see `docs/audit-pipeline.md`), builds frozen YOLO
+dataset versions, fine-tunes small detector candidates,
 benchmarks/gates against an immutable golden dataset, and deploys winners to Hailo-8.
 
 **Core constraint:** Nothing CPU/GPU-heavy runs on the Frigate VM (Intel N150 + Hailo-8, ~20-30 cameras). Training, VLM, and benchmarking run on a separate machine that talks to Frigate only over HTTP.
@@ -15,11 +16,11 @@ benchmarks/gates against an immutable golden dataset, and deploys winners to Hai
 ## At a Glance
 
 - **v0.2.0** | MIT | author: asxzy
-- **363 tests passing** (7.8s)
-- **48 Python source files, ~7900 LOC**
+- **514 tests passing**
+- **65 Python source files, ~13.9k LOC**
 - **3 SQLite migrations**
 - **16 FastAPI endpoints + 6-view vanilla-JS SPA**
-- **7 pipeline stages:** collect → verify → build → train → benchmark → gate → deploy
+- **7 pipeline stages:** collect → build → benchmark-before → train → benchmark → gate → deploy
 - **Branch:** `master`, 29 commits ahead of origin
 
 ## Architecture
@@ -40,7 +41,6 @@ Frigate VM (N150 + Hailo-8)
   ↕ HTTP (collector only)
 Training Machine
   collect (reviews→events→snapshots→SQLite)
-  verify  (VLM annotation via OpenAI-compatible endpoint)
   build   (frozen dataset version with deterministic splits)
   train   (YOLO fine-tune, before/after golden evaluation)
   benchmark (candidate evaluation + Pareto frontier)
@@ -53,7 +53,7 @@ Training Machine
 ```
 src/frigate_learn/
 ├── __init__.py          (11)  v0.2.0, exports AppConfig/load_config
-├── cli.py               (1006) All subcommands (db, collect, status, inspect, triage, verify, dataset, discover, import-coco, benchmark, train, gate, deploy, run, web)
+├── cli.py               (952) All subcommands (db, collect, status, inspect, dataset, discover, import-coco, benchmark, train, gate, deploy, run, web)
 ├── config.py            (421) AppConfig + 9 settings dataclasses, YAML + env interpolation
 ├── db.py                (153) Database class, migration runner, schema_migrations table
 ├── models.py            (127) ORM: Sample, Annotation, Job, CollectionFailure, DiscoveryWindow, Deployment
@@ -68,13 +68,8 @@ src/frigate_learn/
 │   ├── external.py      (182) P10: COCO import → external samples
 │   └── sampling.py       (45) P3: temporal sampling within events
 
-├── annotation/
-│   ├── schema.py        (170) VLMObject, VLMValidationError, JSON schema validation, extract_json_from_response
-│   ├── verifier.py      (242) P4/P8: batches samples through VLMProvider, writes verified annotations, drops failures to quality=bad
-│   └── vlm.py           (169) VLMProvider protocol + OpenAICompatibleProvider (base64 JPEG → chat completions)
-
 ├── dataset/
-│   ├── builder.py       (256) P5: versioned YOLO dataset builder (deterministic splits, manifest, build.json)
+│   ├── builder.py       (256) P5: versioned YOLO dataset builder (deterministic splits, manifest, build.json; audited-only gate: KEEP audit decisions with SAM-refined boxes, frigate_* fallback via audited_only=false)
 │   ├── manifest.py       (68) JSONL manifest append-only by sample_id
 │   ├── splits.py         (68) Deterministic split via SHA-256 hash of sample_id
 │   └── yolo.py          (141) YOLO label format: parse, write, bbox conversion
@@ -94,8 +89,7 @@ src/frigate_learn/
 │   └── hailo.py         (201) P12: export_onnx, compile_hailo (dry-run placeholder), deploy()
 
 ├── inspect/
-│   ├── report.py        (187) P2: HTML report generator
-│   └── triage.py         (96) P2: quality verdict (useful|bad|duplicate|ignore)
+│   └── report.py        (187) P2: HTML report generator
 
 ├── frigate/
 │   ├── client.py        (472) FrigateClient: httpx, retry/backoff, reviews, events, snapshots, motion
@@ -131,7 +125,8 @@ data/
 ├── golden/<version>/             immutable benchmark set
 ├── training/<model-tag>/         results.csv, weights/best.pt, before_after.json
 ├── models/<model>/               ONNX, HEF, manifest.json, frigate-detector.yml
-└── benchmark-results.json
+├── benchmark-baseline.json       golden scores before training starts
+└── benchmark-results.json        golden scores after training (gate input)
 ```
 
 ## Key Conventions
@@ -141,7 +136,7 @@ data/
 - **SQLite via SQLAlchemy 2.x**, WAL mode, explicit migrations via `db init`
 - **Frigate-specifics live ONLY in `frigate/`** — secrets from env/.env
 - **Structured logging:** `logutil` key=value, captured by webapp JobManager
-- **Optional-heavy stages** (train, benchmark, deploy, verify) lazy-import and raise clear RuntimeError hints
+- **Optional-heavy stages** (train, benchmark, deploy) lazy-import and raise clear RuntimeError hints
 - **Never commit:** `.DS_Store`, `*.pt`, `data/` contents
 
 ## Commands

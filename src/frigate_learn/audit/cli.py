@@ -84,7 +84,7 @@ def run_cmd(
     )
 
     try:
-        adapter = build_adapter(in_path)
+        adapter = build_adapter(in_path, assume_crop=config.collection.region_crop)
         sam_teacher = build_sam_teacher(audit)
         reconciler = build_reconciler(audit)
         gates = build_gates(audit)
@@ -110,9 +110,12 @@ def run_cmd(
         samples_per_crop=neg_per_crop,
     )
 
+    cfg_labels = list(audit.labels)
+    effective_filter = tuple(dict.fromkeys([*class_filter, *cfg_labels]))
     options = PipelineOptions(
         limit=sample_limit,
-        classes=list(class_filter),
+        classes=list(effective_filter),
+        ontology=cfg_labels or None,
         sam_only=sam_only,
         resume=resume,
         max_consecutive_vlm_errors=audit.max_consecutive_vlm_errors,

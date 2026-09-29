@@ -16,6 +16,7 @@ def config(tmp_path) -> AppConfig:
     cfg.data.images = "images"
     cfg.data.database = "frigate_learn.db"
     cfg.collection.concurrency = 2
+    cfg.dataset.audited_only = False  # legacy annotation/recovery path by default
     return cfg
 
 

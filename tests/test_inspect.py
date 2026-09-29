@@ -1,14 +1,8 @@
-"""Inspection + triage tests (Phase 2)."""
+"""Inspection tests (Phase 2)."""
 
 from __future__ import annotations
 
 from frigate_learn.inspect.report import collect_records, render_html_report
-from frigate_learn.inspect.triage import (
-    QUALITY_VALUES,
-    set_batch_quality,
-    set_sample_quality,
-    unset_quality,
-)
 from frigate_learn.models import Annotation, Sample, utcnow
 
 
@@ -28,69 +22,6 @@ def _seed(config, db, camera="front"):
                 )
             )
         s.commit()
-
-
-def test_quality_values_are_fixed():
-    assert QUALITY_VALUES == {"useful", "bad", "duplicate", "ignore"}
-
-
-def test_set_and_unset_single(config, db):
-    _seed(config, db)
-    assert set_sample_quality(config, db, "s0", "useful") is True
-    with db.session() as s:
-        assert s.get(Sample, "s0").quality == "useful"
-    assert unset_quality(config, db, "s0") is True
-    with db.session() as s:
-        assert s.get(Sample, "s0").quality is None
-    assert set_sample_quality(config, db, "missing", "useful") is False
-
-
-def test_set_batch_quality_filters(config, db):
-    _seed(config, db)
-    updated = set_batch_quality(config, db, "bad", cameras=["front"], limit=2)
-    assert updated == 2
-    with db.session() as s:
-        values = [r[0] for r in s.query(Sample.quality).all()]
-    assert values.count(None) == 1  # third sample untouched (limit)
-    assert values.count("bad") == 2
-
-
-def test_set_batch_quality_clear(config, db):
-    _seed(config, db)
-    set_batch_quality(config, db, "ignore", cameras=["front"])
-    cleared = set_batch_quality(config, db, None, cameras=["front"], clear=True)
-    assert cleared == 3
-    with db.session() as s:
-        assert all(r[0] is None for r in s.query(Sample.quality).all())
-
-
-def test_set_batch_quality_rejects_unknown_value(config, db):
-    _seed(config, db)
-    try:
-        set_batch_quality(config, db, "nonsense", cameras=["front"])
-        raised = False
-    except ValueError:
-        raised = True
-    assert raised
-    with db.session() as s:
-        assert all(r[0] is None for r in s.query(Sample.quality).all())
-
-
-def test_batch_quality_label_filter_uses_annotations(config, db):
-    _seed(config, db)
-    with db.session() as s:
-        s.add(
-            Annotation(
-                id="car-ann", sample_id="s0", source="frigate", label="car",
-                x1=0.1, y1=0.1, x2=0.5, y2=0.5, verified=0, created_at=utcnow(),
-            )
-        )
-        s.commit()
-    updated = set_batch_quality(config, db, "bad", labels=["car"])
-    assert updated == 1
-    with db.session() as s:
-        assert s.get(Sample, "s0").quality == "bad"
-        assert s.get(Sample, "s1").quality is None
 
 
 def test_collect_records_label_filter_uses_annotations(config, db):

@@ -30,6 +30,7 @@ from .types import (
     Decision,
     FrigateObject,
     GeometryMetrics,
+    PresenceVerdict,
     SamResult,
     VlmResult,
 )
@@ -184,8 +185,16 @@ def build_provenance(
     decision: Decision,
     *,
     error_kind: str | None = None,
+    presence_result: PresenceVerdict | None = None,
+    presence_error: str | None = None,
 ) -> dict[str, Any]:
-    """Machine-readable provenance in the canonical 17-shape."""
+    """Machine-readable provenance.
+
+    The ``vlm`` block records the stage-1 agreement verdict under ``agree``
+    and the stage-2 presence verdict under ``presence`` (when it ran), plus
+    stage errors; entries produced while SAM itself failed carry
+    ``error == "sam"`` with the failure kind in ``error_kind``.
+    """
     source = {
         "type": "frigate",
         "class_name": obj.class_name,
@@ -206,7 +215,11 @@ def build_provenance(
     if error_kind is not None:
         vlm_block["error_kind"] = error_kind
     if vlm_result is not None:
-        vlm_block = vlm_result.as_dict()
+        vlm_block["agree"] = vlm_result.as_dict()
+    if presence_result is not None:
+        vlm_block["presence"] = presence_result.as_dict()
+    if presence_error is not None:
+        vlm_block["presence_error"] = presence_error
     return {
         "sample_id": sample_id,
         "sample_hash": sample_hash,

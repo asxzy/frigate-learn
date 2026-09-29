@@ -46,7 +46,8 @@ def test_run_audit_forwards_options_to_pipeline(tmp_path, monkeypatch):
             return AuditStats(total=5, accepted=4, dropped=1)
 
     monkeypatch.setattr(
-        "frigate_learn.audit.runner.build_adapter", lambda p: FakeAdapter()
+        "frigate_learn.audit.runner.build_adapter",
+        lambda p, assume_crop=None: FakeAdapter(),
     )
     monkeypatch.setattr(
         "frigate_learn.audit.runner.build_sam_teacher", lambda a: FakeSam()

@@ -30,6 +30,7 @@ anywhere.
 from __future__ import annotations
 
 import hashlib
+import json
 import shutil
 import subprocess
 import sys
@@ -76,8 +77,14 @@ def _sha256(path: Path) -> str:
     return hasher.hexdigest()
 
 
-def export_onnx(weights: Path, out_dir: Path, imgsz: int) -> Path:
-    """Export a trained weights file to ONNX (ultralytics export)."""
+def export_onnx(weights: Path, out_dir: Path, imgsz: int, name: str | None = None) -> Path:
+    """Export a trained weights file to ONNX (ultralytics export).
+
+    ``name`` gives the deployed artifact a model-named file. Without it the
+    name comes from the weights (``best.onnx``), which makes a dry run and a
+    real run of the same model leave two different files behind: the real HEF
+    would never replace the dry-run placeholder of the same name.
+    """
     if weights.suffix == ".onnx":
         return weights
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -86,7 +93,7 @@ def export_onnx(weights: Path, out_dir: Path, imgsz: int) -> Path:
     model = YOLO(str(weights))
     model.export(format="onnx", imgsz=imgsz, opset=12, simplify=True)
     onnx = weights.with_suffix(".onnx")
-    dest = out_dir / onnx.name
+    dest = out_dir / (f"{name}.onnx" if name else onnx.name)
     if onnx.exists():
         shutil.copy2(onnx, dest)
         return dest
@@ -325,10 +332,55 @@ def compile_hailo(
     return hef
 
 
+def calibrated_min_confidence(
+    config: AppConfig, model_name: str
+) -> dict[str, float]:
+    """Per-class ``min_confidence`` advice from the last background pass.
+
+    Empty when no background set has been scored, or when nothing fired on it
+    (no advice is better than a default that would cost recall). frigate-learn
+    never writes Frigate's config — this is rendered for a human to paste.
+    """
+    from ..evaluation.background import results_from_json
+
+    path = config.resolve(config.data.root, "background-results.json")
+    if not path.is_file():
+        return {}
+    try:
+        results = results_from_json(path)
+    except (OSError, ValueError):
+        return {}
+    if not results:
+        return {}
+    named = [r for r in results if r.name == model_name]
+    chosen = named[0] if named else min(
+        results, key=lambda r: (round(r.fp_per_image, 6), r.total_detections)
+    )
+    advice = chosen.recommended_min_confidence()
+    if advice:
+        info("deploy using calibrated confidence", model=model_name, classes=sorted(advice))
+    return advice
+
+
 def render_frigate_detector_config(
-    model_name: str, hef_name: str, classes: Sequence[str], imgsz: int
+    model_name: str,
+    hef_name: str,
+    classes: Sequence[str],
+    imgsz: int,
+    min_confidence: float | None = None,
+    class_min_confidence: dict[str, float] | None = None,
 ) -> str:
-    """Frigate ``config.yml`` detector block for a compiled Hailo model."""
+    """Frigate ``config.yml`` detector block for a compiled Hailo model.
+
+    ``min_confidence`` is Frigate's detector-wide confidence floor
+    (``detectors.<name>.min_confidence``), emitted only when the calibration
+    produced advice for a single class — a floor wide enough for one class would
+    also raise it for every other class and cost real detections, so the caller
+    passes ``None`` in that case. Per-class advice is rendered as commented
+    ``objects:`` entries, because that is where Frigate gates a single class
+    (``objects.<name>.min_score``: anything below it is dropped as a false
+    positive), and because frigate-learn does not write Frigate's config.
+    """
     num_classes = len(classes)
     lines = [
         "# --- frigate detectors section (paste under 'detectors:') ---",
@@ -338,7 +390,93 @@ def render_frigate_detector_config(
         f"    hef_path: /usr/share/frigate/models/{hef_name}",
         f"    num_classes: {num_classes}",
     ]
+    if min_confidence is not None:
+        lines.append(f"    min_confidence: {min_confidence:.2f}")
+    advice = dict(class_min_confidence or {})
+    if advice:
+        lines.append(
+            "#"
+        )
+        lines.append(
+            "# Per-class floors measured on mined background tiles"
+            " (frigate-learn benchmark --background):"
+        )
+        lines.append("#   objects:")
+        for label in sorted(advice):
+            lines.append(f"#     {label}:")
+            lines.append(f"#       min_score: {advice[label]:.2f}")
+        lines.append(
+            "# Anything below min_score is dropped before tracking, so this is the"
+        )
+        lines.append(
+            "# per-class false-positive gate; the class keeps its own recall budget."
+        )
     return "\n".join(lines) + "\n"
+
+
+def render_frigate_models_config(
+    model_name: str,
+    hef_name: str,
+    classes: Sequence[str],
+    imgsz: int,
+    *,
+    labelmap_path: str,
+    model_type: str = "yolo-generic",
+    input_tensor: str = "nhwc",
+    input_pixel_format: str = "rgb",
+    input_dtype: str = "uint8",
+) -> str:
+    """Frigate 0.18 ``models:`` (top-level) entry for a custom trained model.
+
+    Follows the exact contract Frigate uses for a locally-registered model: a
+    per-model entry whose ``path`` points at the compiled weights artifact and
+    a ``labelmap_path`` at the generated labelmap. ``width``/``height`` carry
+    the letterbox input size shared by train/eval/export (the invariant the
+    detector is fed at inference), and the tensor/pixel keys match the detector
+    contract (``nhwc`` / ``rgb`` / ``uint8``).
+    """
+    num_classes = len(classes)
+    lines = [
+        "# --- frigate models section (paste under 'models:') ---",
+        "# model input: {imgsz}x{imgsz} (letterbox target shared by train/eval/export)",
+        f"-  name: {model_name}",
+        f"   path: /usr/share/frigate/models/{hef_name}",
+        f"   labelmap_path: {labelmap_path}",
+        f"   num_classes: {num_classes}",
+        f"   width: {imgsz}",
+        f"   height: {imgsz}",
+        f"   model_type: {model_type}",
+        f"   input_tensor: {input_tensor}",
+        f"   input_pixel_format: {input_pixel_format}",
+        f"   input_dtype: {input_dtype}",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def write_plus_model_pair(
+    cache_dir: Path,
+    model_name: str,
+    hef_path: Path,
+    label_paths: Sequence[Path],
+    *,
+    imgsz: int,
+    metadata: dict[str, Any] | None = None,
+) -> tuple[Path, Path]:
+    """Write a local ``plus://``-contract cache pair: ``<id>.hef`` + ``<id>.json``.
+
+    This mirrors the two files that arrive in ``{CONFIG_DIR}/model_cache`` when
+    Frigate resolves ``path: plus://<id>`` — the HEF weights plus the metadata
+    JSON Frigate's model manager reads. Producing this pair locally is what lets
+    frigate-learn register a trained model as a "Plus model" **without any Plus
+    traffic**: drop both files into Frigate's ``model_cache`` volume and point
+    the model config at ``plus://<id>`` (or the plain ``path``). ``label_paths``
+    are the camera-side *.hef + *.json written by :ref:`render-plus-model-cache`.
+    """
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    pair = _PlusContract.write_plus_pair(
+        cache_dir, model_name, hef_path, label_paths, imgsz=imgsz, metadata=metadata
+    )
+    return pair
 
 
 def deploy(
@@ -388,7 +526,9 @@ def deploy(
             onnx_path.write_text("# dry-run placeholder ONNX\n", encoding="utf-8")
         else:
             info("onnx export start", model=model_name, weights=str(weights))
-            onnx_path = export_onnx(Path(weights), models_dir, imgsz=imgsz)
+            onnx_path = export_onnx(
+                Path(weights), models_dir, imgsz=imgsz, name=model_name
+            )
             info("onnx export done", model=model_name, onnx=onnx_path.name)
     hef_path = compile_hailo(
         onnx_path,
@@ -402,6 +542,7 @@ def deploy(
         imgsz=imgsz,
     )
     model_classes = config.model_class_names()
+    advice = calibrated_min_confidence(config, model_name)
 
     manifest = models_dir / "manifest.json"
     manifest.write_text(
@@ -416,6 +557,7 @@ def deploy(
         f'  "hef_sha256": "{_sha256(hef_path)}",\n'
         f'  "label_space": "{config.training.label_space}",\n'
         f'  "num_classes": {len(model_classes)},\n'
+        f'  "class_min_confidence": {json.dumps(advice, sort_keys=True)},\n'
         f'  "dry_run": {"true" if dry_run else "false"},\n'
         f'  "hef_pending": {"true" if dry_run else "false"}\n'
         "}\n",
@@ -423,7 +565,12 @@ def deploy(
     )
 
     snippet = render_frigate_detector_config(
-        model_name, hef_path.name, model_classes, imgsz=imgsz
+        model_name,
+        hef_path.name,
+        model_classes,
+        imgsz=imgsz,
+        min_confidence=min(advice.values()) if len(advice) == 1 else None,
+        class_min_confidence=advice if len(advice) > 1 else None,
     )
     (models_dir / "frigate-detector.yml").write_text(snippet, encoding="utf-8")
 
@@ -472,6 +619,7 @@ __all__ = [
     "HailoCompileError",
     "HailoCompilerMissing",
     "build_calibration_set",
+    "calibrated_min_confidence",
     "compile_hailo",
     "deploy",
     "export_onnx",

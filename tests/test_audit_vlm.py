@@ -1,8 +1,10 @@
 """VLM parser and reconciler tests.
 
-Parser must be strict: missing fields, wrong types, and malformed JSON are
+Parsers must be strict: missing fields, wrong types, and malformed JSON are
 rejected — never inferred. The reconciler talks to an OpenAI-compatible
-endpoint (oMLX) mocked with respx and never leaks the class into the prompt.
+endpoint (oMLX) mocked with respx. Stage 1 (agree) names the reported label
+(the verification question); stage 2 (presence) is label-free. Neither
+stage ever sends a candidate label list.
 """
 
 from __future__ import annotations
@@ -19,47 +21,51 @@ from frigate_learn.audit.vlm import (
     VlmResultError,
     VlmTransportError,
     build_reconciler,
+    parse_presence_result,
     parse_vlm_result,
 )
 
 
 def _good_raw() -> dict:
     return {
-        "bbox_covers_object": True,
-        "class_label": "person",
+        "label_agrees": True,
+        "box_covers_object": True,
     }
+
+
+def _good_presence_raw() -> dict:
+    return {"object_present": True}
 
 
 def test_parse_valid():
     result = parse_vlm_result(_good_raw())
-    assert result.object_present is True
-    assert result.bbox_covers_object is True
-    assert result.class_label == "person"
+    assert result.label_agrees is True
+    assert result.box_covers_object is True
     assert result.all_conditions_met is True
 
 
-def test_parse_absent_object():
-    result = parse_vlm_result({"bbox_covers_object": True, "class_label": ""})
-    assert result.object_present is False
+def test_parse_label_disagrees():
+    result = parse_vlm_result({"label_agrees": False, "box_covers_object": True})
+    assert result.label_agrees is False
     assert result.all_conditions_met is False
-    assert result.failing_conditions() == ["object_present"]
+    assert result.failing_conditions() == ["label_mismatch"]
 
 
 def test_parse_missing_field_rejected():
     raw = _good_raw()
-    del raw["class_label"]
+    del raw["label_agrees"]
     with pytest.raises(VlmResultError, match="missing required fields"):
         parse_vlm_result(raw)
 
 
 def test_parse_wrong_type_rejected():
     raw = _good_raw()
-    raw["bbox_covers_object"] = "yes"
+    raw["label_agrees"] = "yes"
     with pytest.raises(VlmResultError, match="must be bool"):
         parse_vlm_result(raw)
     raw2 = _good_raw()
-    raw2["class_label"] = 7
-    with pytest.raises(VlmResultError, match="must be str"):
+    raw2["box_covers_object"] = 1
+    with pytest.raises(VlmResultError, match="must be bool"):
         parse_vlm_result(raw2)
 
 
@@ -90,11 +96,37 @@ def test_parse_old_biased_schema_rejected():
         parse_vlm_result(raw)
 
 
+def test_parse_old_identification_schema_rejected():
+    raw = {"bbox_covers_object": True, "class_label": "person"}
+    with pytest.raises(VlmResultError, match="missing required fields"):
+        parse_vlm_result(raw)
+
+
+def test_parse_presence_valid():
+    result = parse_presence_result(_good_presence_raw())
+    assert result.object_present is True
+
+
+def test_parse_presence_missing_field_rejected():
+    with pytest.raises(VlmResultError, match="missing required fields"):
+        parse_presence_result({})
+
+
+def test_parse_presence_wrong_type_rejected():
+    with pytest.raises(VlmResultError, match="must be bool"):
+        parse_presence_result({"object_present": "yes"})
+
+
+def test_parse_presence_not_a_dict_rejected():
+    with pytest.raises(VlmResultError, match="expected JSON object"):
+        parse_presence_result("nothing")
+
+
 def test_extract_json_from_fenced_text():
     from frigate_learn.audit.vlm import _extract_json_from_response
 
-    text = "Here is the answer: {\"bbox_covers_object\": true, \"class_label\": \"person\"}"
-    assert "bbox_covers_object" in str(_extract_json_from_response(text))
+    text = "Here is the answer: {\"label_agrees\": true, \"box_covers_object\": true}"
+    assert "label_agrees" in str(_extract_json_from_response(text))
 
 
 def test_missing_json_rejected():
@@ -110,9 +142,7 @@ def _image(tmp_path: Path) -> Path:
     return path
 
 
-def test_reconciler_happy_path(tmp_path):
-    import json as _json
-
+def test_reconciler_agree_happy_path(tmp_path):
     recon = build_reconciler("http://omlx:8080/v1", "qwen-7b", max_retries=0)
     with respx.mock() as m:
         m.post("http://omlx:8080/v1/chat/completions").mock(
@@ -120,35 +150,53 @@ def test_reconciler_happy_path(tmp_path):
                 200,
                 json={
                     "choices": [
-                        {"message": {"content": _json.dumps(_good_raw())}},
+                        {"message": {"content": json.dumps(_good_raw())}},
                     ]
                 },
             ),
         )
-        result = recon.reconcile(_image(tmp_path), class_options=["person", "car"])
+        result = recon.agree(_image(tmp_path), "person")
     assert result.all_conditions_met is True
+    assert result.label_agrees is True
+
+
+def test_reconciler_presence_happy_path(tmp_path):
+    recon = build_reconciler("http://omlx:8080/v1", "qwen-7b", max_retries=0)
+    with respx.mock() as m:
+        m.post("http://omlx:8080/v1/chat/completions").mock(
+            return_value=Response(
+                200,
+                json={
+                    "choices": [
+                        {"message": {"content": json.dumps(_good_presence_raw())}},
+                    ]
+                },
+            ),
+        )
+        result = recon.presence(_image(tmp_path))
+    assert result.object_present is True
 
 
 def test_reconciler_wrapped_json(tmp_path):
     recon = build_reconciler("http://omlx:8080/v1", "qwen-7b", max_retries=0)
-    wrapped = "```json\n{\"bbox_covers_object\": true, \"class_label\": \"person\"}"
+    wrapped = "```json\n{\"label_agrees\": true, \"box_covers_object\": true}"
     with respx.mock() as m:
         m.post("http://omlx:8080/v1/chat/completions").mock(
             return_value=Response(200, json={"choices": [{"message": {"content": wrapped}}]}),
         )
-        result = recon.reconcile(_image(tmp_path))
+        result = recon.agree(_image(tmp_path), "person")
     assert result.all_conditions_met is True
 
 
 def test_reconciler_malformed_schema_raises(tmp_path):
     recon = build_reconciler("http://omlx:8080/v1", "qwen-7b", max_retries=1)
-    bad = "{\"bbox_covers_object\": true}"
+    bad = "{\"box_covers_object\": true}"
     with respx.mock() as m:
         m.post("http://omlx:8080/v1/chat/completions").mock(
             return_value=Response(200, json={"choices": [{"message": {"content": bad}}]}),
         )
         with pytest.raises(VlmResultError, match="missing required fields"):
-            recon.reconcile(_image(tmp_path))
+            recon.agree(_image(tmp_path), "person")
 
 
 def test_reconciler_transport_error_retries_then_transport(tmp_path):
@@ -158,7 +206,7 @@ def test_reconciler_transport_error_retries_then_transport(tmp_path):
             return_value=Response(503, json={"error": "overloaded"}),
         )
         with pytest.raises(VlmTransportError):
-            recon.reconcile(_image(tmp_path))
+            recon.presence(_image(tmp_path))
         assert len(m.calls) == 3
 
 
@@ -169,7 +217,7 @@ def test_reconciler_http_500_raises_transport(tmp_path):
             return_value=Response(500, json={"error": "boom"}),
         )
         with pytest.raises(VlmTransportError):
-            recon.reconcile(_image(tmp_path))
+            recon.agree(_image(tmp_path), "person")
 
 
 def test_reconciler_payload_shape(tmp_path):
@@ -179,7 +227,7 @@ def test_reconciler_payload_shape(tmp_path):
             return_value=Response(200, json={"choices": [{"message": {"content": "{}"}}]}),
         )
         with pytest.raises(VlmResultError):
-            recon.reconcile(_image(tmp_path), class_options=["person", "car"])
+            recon.agree(_image(tmp_path), "person")
         body = json.loads(m.calls[0].request.content)
     assert body["temperature"] == 0.0
     assert body["response_format"] == {"type": "json_object"}
@@ -190,20 +238,35 @@ def test_reconciler_payload_shape(tmp_path):
     assert "image_url" in user["content"][1]
 
 
-def test_reconciler_never_leaks_expected_class(tmp_path):
+def test_agree_prompt_names_label_but_never_a_candidate_list(tmp_path):
     recon = build_reconciler("http://omlx:8080/v1", "qwen-7b", max_retries=0)
     with respx.mock() as m:
         m.post("http://omlx:8080/v1/chat/completions").mock(
             return_value=Response(200, json={"choices": [{"message": {"content": "{}"}}]}),
         )
         with pytest.raises(VlmResultError):
-            recon.reconcile(_image(tmp_path), class_options=["person", "car"])
+            recon.agree(_image(tmp_path), "motorcycle")
         body = json.loads(m.calls[0].request.content)
     text = body["messages"][1]["content"][0]["text"]
-    assert "person" in text
-    assert "car" in text
+    assert "motorcycle" in text
+    assert "label_agrees" in body["messages"][0]["content"]
+    assert "Allowed labels" not in text and "Allowed labels" not in body["messages"][0]["content"]
     assert "expected" not in text.lower()
     assert "frigate" not in text.lower()
+
+
+def test_presence_prompt_is_label_free(tmp_path):
+    recon = build_reconciler("http://omlx:8080/v1", "qwen-7b", max_retries=0)
+    with respx.mock() as m:
+        m.post("http://omlx:8080/v1/chat/completions").mock(
+            return_value=Response(200, json={"choices": [{"message": {"content": "{}"}}]}),
+        )
+        with pytest.raises(VlmResultError):
+            recon.presence(_image(tmp_path))
+        body = json.loads(m.calls[0].request.content)
+    text = body["messages"][1]["content"][0]["text"]
+    assert "person" not in text
+    assert "object_present" in body["messages"][0]["content"]
 
 
 def test_reconciler_hard_deadline_bounds_slow_server(tmp_path, monkeypatch):
@@ -230,7 +293,7 @@ def test_reconciler_hard_deadline_bounds_slow_server(tmp_path, monkeypatch):
     )
     t0 = _time.monotonic()
     with pytest.raises(VlmTransportError) as exc_info:
-        recon.reconcile(_image(tmp_path))
+        recon.agree(_image(tmp_path), "person")
     elapsed = _time.monotonic() - t0
     _time.sleep(0.05)
     assert "timed out" in str(exc_info.value)

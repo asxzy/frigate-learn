@@ -31,6 +31,7 @@ config.docker.yaml
 
 # Large reproducible artifacts (model weights, Hailo DFC wheel)
 *.whl
+!hailo_dataflow_compiler-*.whl
 *.pt
 best.onnx
 best.hef

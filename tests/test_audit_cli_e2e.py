@@ -19,6 +19,7 @@ import threading
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import ClassVar
 
 import numpy as np
 import pytest
@@ -26,18 +27,27 @@ from click.testing import CliRunner
 from PIL import Image, ImageDraw
 
 from frigate_learn.audit.cli import audit_group
+from frigate_learn.audit.sam import SamTeacherError
 from frigate_learn.audit.types import BoundingBox, Mask, SamResult
 
 
 class StubSamTeacher:
-    """Deterministic stand-in for MlxSam3Teacher with the same call surface."""
+    """Deterministic stand-in for MlxSam3Teacher with the same call surface.
+
+    ``absent_classes`` marks classes SAM cannot ground (a run-kind failure):
+    those crops get the stage-2 presence question instead of a SAM verdict,
+    so the e2e suite can produce confirmed false positives.
+    """
 
     model_key = "stub-sam:rect:1"
+    absent_classes: ClassVar[set] = set()
 
     def __init__(self, **kwargs):
         self.kwargs = dict(kwargs)
 
     def predict(self, image, frigate_class, frigate_bbox):
+        if frigate_class in type(self).absent_classes:
+            raise SamTeacherError("no candidate grounded", kind="run")
         width, height = image.size
         x1 = int(frigate_bbox.x1) + 2
         y1 = int(frigate_bbox.y1) + 2
@@ -61,22 +71,27 @@ class StubSamTeacher:
 class VlmScenario:
     """State a fake VLM server consults for its responses.
 
-    The fake acts blind like the real inspector: it answers per-call from
-    ``class_seq`` (never from the image text, which contains no class hint).
-    Calls whose sequence number is in ``absent_on`` report no object.
+    The fake answers per-call from a global sequence counter, keyed by
+    stage: stage-1 (agree) questions return ``label_agrees`` +
+    ``box_covers_object``; stage-2 (presence) questions return
+    ``object_present``. ``disagree_on`` marks stage-1 sequences that deny
+    the label; ``no_object_on`` marks stage-2 sequences that find no
+    object (together they make a confirmed false positive => hard negative).
     """
 
-    class_seq: list = field(default_factory=lambda: ["person"])
-    absent_on: set = field(default_factory=lambda: set())
+    disagree_on: set = field(default_factory=lambda: set())
+    no_object_on: set = field(default_factory=lambda: set())
     transport_fail_on: set = field(default_factory=lambda: set())
     calls: list = field(default_factory=list)
     lock: threading.Lock = field(default_factory=threading.Lock)
 
-    def verdict_for(self, seq: int) -> dict:
-        if seq in self.absent_on:
-            return {"bbox_covers_object": True, "class_label": ""}
-        label = self.class_seq[seq % len(self.class_seq)]
-        return {"bbox_covers_object": True, "class_label": label}
+    def verdict_for(self, seq: int, stage: str) -> dict:
+        if stage == "agree":
+            return {
+                "label_agrees": seq not in self.disagree_on,
+                "box_covers_object": True,
+            }
+        return {"object_present": seq not in self.no_object_on}
 
 
 def _make_handler(scenario: VlmScenario):
@@ -94,7 +109,9 @@ def _make_handler(scenario: VlmScenario):
                 self.end_headers()
                 self.wfile.write(data)
                 return
-            fields = scenario.verdict_for(seq)
+            user_text = body["messages"][1]["content"][0]["text"]
+            stage = "presence" if not str(user_text or "").strip() else "agree"
+            fields = scenario.verdict_for(seq, stage)
             payload = {"choices": [{"message": {"content": json.dumps(fields, sort_keys=True)}}]}
             data = json.dumps(payload).encode("utf-8")
             self.send_response(200)
@@ -338,9 +355,12 @@ def _run_stats_json(output: str) -> dict:
 
 def test_manifest_end_to_end(tmp_path, fake_vlm, monkeypatch):
     scenario, base_url = fake_vlm
-    scenario.class_seq = ["person", "car"]
-    scenario.absent_on = {2}
+    # b1's crop grounds nothing: SAM run-fails (absent class) and the
+    # stage-2 presence question (its only reader call, seq 2) finds no
+    # object => confirmed false positive => hard negative.
+    scenario.no_object_on = {2}
     monkeypatch.setattr("frigate_learn.audit.sam.MlxSam3Teacher", StubSamTeacher)
+    StubSamTeacher.absent_classes = {"bird"}
     dataset = _make_manifest_dataset(tmp_path / "dataset", [
         {"id": "p1", "label": "person", "rows": 96, "cols": 128, "box": [0.30, 0.30, 0.55, 0.75]},
         {"id": "c1", "label": "car", "rows": 64, "cols": 96, "box": [0.20, 0.40, 0.70, 0.60]},
@@ -354,22 +374,26 @@ def test_manifest_end_to_end(tmp_path, fake_vlm, monkeypatch):
         training="out/training",
         vlm_base=base_url,
     )
-
-    result = _invoke(["run", "--config", str(cfg), "--stats-json"])
-    assert result.exit_code == 0, result.output
-    stats = _run_stats_json(result.output)
-    assert stats["total"] == 3
-    assert stats["processed"] == 3
-    assert stats["sam_ok"] == 3
-    assert stats["sam_fail"] == 0
-    assert stats["vlm_calls"] == 3
-    assert stats["accepted"] == 2
-    assert stats["dropped"] == 1
-    assert stats["pending"] == 0
-    assert stats["agreements"] == 2
-    assert stats["disagreements"] == 1
-    assert stats["acceptance_rate"] == round(2 / 3, 4)
-    assert stats["hard_negatives_written"] >= 1
+    try:
+        result = _invoke(["run", "--config", str(cfg), "--stats-json"])
+        assert result.exit_code == 0, result.output
+        stats = _run_stats_json(result.output)
+        assert stats["total"] == 3
+        assert stats["processed"] == 3
+        assert stats["sam_ok"] == 2
+        assert stats["sam_fail"] == 1
+        assert stats["vlm_calls"] == 3
+        assert stats["presence_checks"] == 1
+        assert stats["verified_false_positives"] == 1
+        assert stats["accepted"] == 2
+        assert stats["dropped"] == 1
+        assert stats["pending"] == 0
+        assert stats["agreements"] == 2
+        assert stats["disagreements"] == 1
+        assert stats["acceptance_rate"] == round(2 / 3, 4)
+        assert stats["hard_negatives_written"] >= 1
+    finally:
+        StubSamTeacher.absent_classes = set()
 
     audit_out = tmp_path / "out" / "audit"
     training_out = tmp_path / "out" / "training"
@@ -547,7 +571,24 @@ def test_stats_command_aggregates(tmp_path, fake_vlm, monkeypatch):
         assert agg[key] == run_stats[key], key
 
 
-def test_cli_degrades_when_models_missing(tmp_path):
+def test_cli_degrades_when_models_missing(tmp_path, monkeypatch):
+    from frigate_learn.audit.sam import SamTeacherError
+
+    class MissingBackendTeacher:
+        model_key = "missing-sam:0"
+
+        def __init__(self, **kwargs):
+            pass
+
+        def predict(self, image, frigate_class, frigate_bbox):
+            raise SamTeacherError(
+                "sam3_mlx not installed. Install: pip install -e .[audit]",
+                kind="import",
+            )
+
+    monkeypatch.setattr(
+        "frigate_learn.audit.sam.MlxSam3Teacher", MissingBackendTeacher
+    )
     dataset = _make_manifest_dataset(tmp_path / "dataset", [
         {"id": "p1", "label": "person", "rows": 96, "cols": 128, "box": [0.30, 0.30, 0.55, 0.75]},
         {"id": "c1", "label": "car", "rows": 64, "cols": 96, "box": [0.20, 0.40, 0.70, 0.60]},
@@ -575,6 +616,9 @@ def test_cli_degrades_when_models_missing(tmp_path):
 
 def test_overrides_are_honored(tmp_path, fake_vlm, monkeypatch):
     scenario, base_url = fake_vlm
+    # a2's original audit drops: stage-1 reader denies the label, stage 2
+    # confirms an object => verification_failed; the human override KEEPs it.
+    scenario.disagree_on = {1}
     monkeypatch.setattr("frigate_learn.audit.sam.MlxSam3Teacher", StubSamTeacher)
     dataset = _make_manifest_dataset(tmp_path / "dataset", [
         {"id": "a1", "label": "person", "rows": 96, "cols": 128, "box": [0.30, 0.30, 0.55, 0.75]},

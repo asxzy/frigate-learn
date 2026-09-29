@@ -1,0 +1,113 @@
+{
+  "sample_count": 238,
+  "classes": [
+    "person",
+    "car",
+    "cat"
+  ],
+  "variants": [
+    "vlm",
+    "crop"
+  ],
+  "load": {
+    "seconds": 11.49,
+    "device": "mps",
+    "rss_mb": 6176.0,
+    "weights_bytes": 4426558864
+  },
+  "phase_decider_vlm_wall_s": 879.41,
+  "phase_decider_vlm_latency_ms": {
+    "n": 30,
+    "p50_ms": 29661.69,
+    "p95_ms": 31678.59,
+    "mean_ms": 29313.39
+  },
+  "phase_decider_vlm": {
+    "n": 238,
+    "gt_agreed": 212,
+    "gt_dist": {
+      "person": 147,
+      "car": 45,
+      "cat": 20
+    },
+    "label_accuracy_vs_gt": 0.9906,
+    "per_class_label_accuracy": {
+      "person": {
+        "n": 147,
+        "accuracy": 0.9864
+      },
+      "car": {
+        "n": 45,
+        "accuracy": 1.0
+      },
+      "cat": {
+        "n": 20,
+        "accuracy": 1.0
+      }
+    },
+    "label_agreement_with_frigate": 0.8908,
+    "covers_agreement_with_vlm": 0.8571,
+    "claimed_yes_share": 0.8782,
+    "claimed_accuracy_vs_ref_keep": 0.958,
+    "decision": {
+      "ref_keep": 211,
+      "ref_drop": 27,
+      "keep_pred_ok": 185,
+      "drop_hits": 24,
+      "drop_preds": 53,
+      "keep_wrong": 29,
+      "accuracy": 0.8655,
+      "drop_recall": 0.8889,
+      "false_drop_of_keep": 0.1374,
+      "majority_baseline_accuracy": 0.8866
+    }
+  },
+  "phase_decider_crop_wall_s": 287.26,
+  "phase_decider_crop_latency_ms": {
+    "n": 30,
+    "p50_ms": 6532.1,
+    "p95_ms": 22596.56,
+    "mean_ms": 9575.32
+  },
+  "phase_decider_crop": {
+    "n": 238,
+    "gt_agreed": 212,
+    "gt_dist": {
+      "person": 147,
+      "car": 45,
+      "cat": 20
+    },
+    "label_accuracy_vs_gt": 0.9953,
+    "per_class_label_accuracy": {
+      "person": {
+        "n": 147,
+        "accuracy": 0.9932
+      },
+      "car": {
+        "n": 45,
+        "accuracy": 1.0
+      },
+      "cat": {
+        "n": 20,
+        "accuracy": 1.0
+      }
+    },
+    "label_agreement_with_frigate": 0.9328,
+    "covers_agreement_with_vlm": null,
+    "claimed_yes_share": 0.9034,
+    "claimed_accuracy_vs_ref_keep": 0.958,
+    "decision": {
+      "ref_keep": 211,
+      "ref_drop": 27,
+      "keep_pred_ok": 222,
+      "drop_hits": 15,
+      "drop_preds": 16,
+      "keep_wrong": 1,
+      "accuracy": 0.9454,
+      "drop_recall": 0.5556,
+      "false_drop_of_keep": 0.0047,
+      "majority_baseline_accuracy": 0.8866
+    }
+  },
+  "final_rss_mb": 6176.0
+}

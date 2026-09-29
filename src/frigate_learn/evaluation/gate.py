@@ -6,9 +6,25 @@ A candidate passes only when it stays inside the deployment envelope:
 - mAP50 not worse than the baseline by more than ``min_map50_delta``
 - FP rate not worse than the baseline by more than ``max_fp_rate_delta``
 - CPU (when measured) <= ``max_cpu_percent``
+- background false positives <= ``max_background_fp_per_image`` and per class
+  <= ``background_fp_by_class`` (absolute — see below)
 
 With no baseline (first deploy), the metric deltas are skipped and the gate is
 latency/CPU-only — a fresh model must at least fit the latency budget.
+
+The background criteria exist because the golden deltas are blind to the most
+expensive failure mode. The golden set is built from detection crops, so every
+image in it contains an object: a model can be perfect on golden and still call
+the plain background of a fixed camera "cat" without moving the precision or
+FP-rate delta. The background set (``evaluation.background_set``, mined by
+``collection.background``) holds only object-free crops, so it is scored
+separately and gated on absolute counts. Those checks run with or without a
+baseline, and a missing measurement is reported as such — never a silent pass.
+
+``metrics_schema`` guards the comparison itself: FP accounting changed in
+schema 2 (a class with no ground truth now counts its predictions as false
+positives). A baseline written under a different schema is not comparable, so
+the deltas are skipped and the reason is recorded.
 """
 
 from __future__ import annotations
@@ -18,12 +34,17 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from ..config import AppConfig, DeploymentSettings
 from ..db import Database
 from ..logutil import info
 from ..models import Deployment, utcnow
 from .benchmark import CandidateResult
+from .metrics import METRICS_SCHEMA
+
+if TYPE_CHECKING:
+    from .background import BackgroundMetrics
 
 
 @dataclass
@@ -44,10 +65,53 @@ class GateResult:
         )
 
 
+def _check_background(
+    background: "BackgroundMetrics | None",
+    limits: DeploymentSettings,
+) -> list[tuple[bool, str]]:
+    """Absolute background-FP criteria, independent of any baseline."""
+    wanted_image = limits.max_background_fp_per_image
+    wanted_class = limits.background_fp_by_class or {}
+    if wanted_image is None and not wanted_class:
+        return []
+    if background is None:
+        return [
+            (
+                False,
+                "background set not measured: mine one with "
+                "`frigate-learn collect-background` and set evaluation.background_set",
+            )
+        ]
+    out: list[tuple[bool, str]] = []
+    if wanted_image is not None:
+        ok = background.fp_per_image <= wanted_image
+        out.append(
+            (
+                ok,
+                f"background fp/image {background.fp_per_image:.4f} "
+                f"({'<=' if ok else '>'} limit {wanted_image:.4f})",
+            )
+        )
+    for label in sorted(wanted_class):
+        count = background.detections_for(label)
+        limit = wanted_class[label]
+        ok = count <= limit
+        out.append(
+            (
+                ok,
+                f"background '{label}' detections {count} "
+                f"({'<=' if ok else '>'} limit {limit})",
+            )
+        )
+    return out
+
+
 def evaluate_gate(
     candidate: CandidateResult,
     limits: DeploymentSettings,
     baseline: CandidateResult | None = None,
+    *,
+    background: "BackgroundMetrics | None" = None,
 ) -> GateResult:
     reasons: list[str] = []
     ok = True
@@ -75,8 +139,19 @@ def evaluate_gate(
             )
             ok = False
 
+    for passed, reason in _check_background(background, limits):
+        reasons.append(reason)
+        if not passed:
+            ok = False
+
     if baseline is None:
         reasons.append("no baseline: metric deltas skipped")
+    elif candidate.metrics.metrics_schema != baseline.metrics.metrics_schema:
+        reasons.append(
+            f"baseline metrics schema {baseline.metrics.metrics_schema} != candidate "
+            f"{candidate.metrics.metrics_schema}: metric deltas skipped "
+            f"(current schema {METRICS_SCHEMA})"
+        )
     else:
         recall_delta = candidate.recall - baseline.recall
         map50_delta = candidate.map50 - baseline.map50
@@ -122,9 +197,13 @@ def record_deployment(
     artifact_hash: str | None = None,
     version: str = "",
     deployed: bool = False,
+    background: "BackgroundMetrics | None" = None,
 ) -> str:
     """Persist one evaluation + verdict into the ``deployments`` ledger."""
     deployment_id = str(uuid.uuid4())
+    metrics_payload = result.metrics.to_dict()
+    if background is not None:
+        metrics_payload["background"] = background.to_dict()
     with db.session() as session:
         session.add(
             Deployment(
@@ -133,7 +212,7 @@ def record_deployment(
                 version=version,
                 artifact_path=artifact_path,
                 artifact_hash=artifact_hash,
-                metrics_json=json.dumps(result.metrics.to_dict(), sort_keys=True),
+                metrics_json=json.dumps(metrics_payload, sort_keys=True),
                 verdict="PASS" if gate.passed else "FAIL",
                 reasons_json=json.dumps({"reasons": gate.reasons}, sort_keys=True),
                 deployed=1 if deployed else 0,

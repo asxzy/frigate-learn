@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+
 import pytest
 from click.testing import CliRunner
 
@@ -122,3 +123,221 @@ def test_run_rejects_unknown_stage(dbenv):
     result = CliRunner().invoke(cli, ["run", "--steps", "nope"], env=dbenv)
     assert result.exit_code != 0
     assert "unknown stage" in result.output.lower()
+
+
+class _StubTrainResult:
+    model_name = "yolov8n"
+    dataset_version = "v001"
+    output_dir = "out"
+    weights_path = None
+
+
+def _capture_train_device(dbenv, monkeypatch, args):
+    from frigate_learn.training.trainer import Trainer
+
+    seen = {}
+
+    def _fake_train(self, model, version, **kw):
+        seen.update(kw)
+        return _StubTrainResult()
+
+    monkeypatch.setattr(Trainer, "train", _fake_train)
+    result = CliRunner().invoke(cli, ["train", "yolov8n", "v001", *args], env=dbenv)
+    return result, seen
+
+
+def test_train_mps_flag_sets_device(dbenv, monkeypatch):
+    result, seen = _capture_train_device(dbenv, monkeypatch, ["--mps"])
+    assert result.exit_code == 0, result.output
+    assert seen["device"] == "mps"
+
+
+def test_train_device_option_passes_through(dbenv, monkeypatch):
+    result, seen = _capture_train_device(dbenv, monkeypatch, ["--device", "cpu"])
+    assert result.exit_code == 0, result.output
+    assert seen["device"] == "cpu"
+
+
+def test_train_rejects_mps_with_device(dbenv, monkeypatch):
+    result, _ = _capture_train_device(dbenv, monkeypatch, ["--mps", "--device", "cpu"])
+    assert result.exit_code != 0
+    assert "mutually exclusive" in result.output.lower()
+
+
+def test_run_forwards_device_to_the_train_stage(dbenv, monkeypatch):
+    from frigate_learn import run as run_mod
+
+    seen = {}
+    original = run_mod._step_train
+
+    def _spy(config, db, ctx):
+        seen["device"] = ctx.get("train_device")
+        return original(config, db, ctx)
+
+    monkeypatch.setattr(run_mod, "_step_train", _spy)
+    result = CliRunner().invoke(cli, ["run", "--steps", "train", "--device", "mps"], env=dbenv)
+    assert result.exit_code == 0, result.output
+    assert seen["device"] == "mps"
+
+def test_benchmark_background_echoes_every_calibration_state(dbenv, monkeypatch, tmp_path, capsys):
+    """A class with no background hit has nothing to recommend; the echo must say
+    so instead of formatting a missing recommendation as a float."""
+    import json
+
+    from frigate_learn import cli as cli_mod
+    from frigate_learn.evaluation.background import BackgroundMetrics, ThresholdAdvice
+
+    root = tmp_path / "bgset"
+    (root / "images").mkdir(parents=True)
+    (root / "images" / "tile0.jpg").write_bytes(b"x")
+    (root / "manifest.jsonl").write_text(
+        json.dumps({"sample_id": "b0", "image": "images/tile0.jpg", "camera": "cat_cam"})
+        + "\n"
+    )
+
+    metrics = BackgroundMetrics(
+        name="yolov8s",
+        version="v005",
+        images=3,
+        conf_floor=0.10,
+        total_detections=2,
+        per_class={"cat": 2, "dog": 0, "umbrella": 1, "oven": 8},
+        thresholds={
+            "cat": ThresholdAdvice(
+                label="cat",
+                background_false_positives=2,
+                recommended_min_confidence=0.95,
+                golden_recall_at_floor=1.0,
+                golden_recall_at_threshold=0.4,
+                recall_cost=0.6,
+                within_budget=False,
+            ),
+            "dog": ThresholdAdvice(
+                label="dog",
+                background_false_positives=0,
+                recommended_min_confidence=None,
+                golden_recall_at_floor=0.5,
+                golden_recall_at_threshold=None,
+                recall_cost=0.0,
+                within_budget=True,
+            ),
+            "umbrella": ThresholdAdvice(
+                label="umbrella",
+                background_false_positives=1,
+                recommended_min_confidence=0.10,
+                golden_recall_at_floor=1.0,
+                golden_recall_at_threshold=1.0,
+                recall_cost=0.0,
+                within_budget=True,
+            ),
+            "oven": ThresholdAdvice(
+                label="oven",
+                background_false_positives=8,
+                recommended_min_confidence=0.20,
+                golden_recall_at_floor=None,
+                golden_recall_at_threshold=None,
+                recall_cost=0.0,
+                within_budget=True,
+            ),
+        },
+    )
+    monkeypatch.setattr(
+        "frigate_learn.evaluation.backends.UltralyticsBackend", lambda *a, **k: None
+    )
+    monkeypatch.setattr(
+        "frigate_learn.training.candidates.resolve", lambda name: type("C", (), {"weights": "w.pt"})()
+    )
+    monkeypatch.setattr(
+        "frigate_learn.evaluation.background.evaluate_background",
+        lambda *a, **k: metrics,
+    )
+    monkeypatch.setattr(cli_mod, "_require_ml", lambda: None)
+
+    config = cli_mod.load_config(dbenv["FRIGATE_LEARN_CONFIG"])
+    config.resolve(config.data.root, ".").mkdir(parents=True, exist_ok=True)
+    cli_mod._background_benchmark(
+        config, set_name=str(root), names=["yolov8s"], conf_floor=0.10,
+        recall_budget=0.02, golden=None,
+    )
+    out = config.resolve(config.data.root, "background-results.json")
+    assert out.is_file()
+    printed = capsys.readouterr().out
+    assert "no threshold within recall budget" in printed
+    assert "nothing to calibrate" in printed
+    assert "min_confidence=0.10" in printed
+    assert "min_confidence=0.20" in printed
+    assert "recall n/a (no golden images)" in printed
+
+
+def test_benchmark_background_scores_the_newly_trained_run(dbenv, monkeypatch, tmp_path):
+    """The model you just trained is the one whose background hits matter; the
+    background pass must not be limited to the configured candidate names."""
+    import json
+    from pathlib import Path as _Path
+
+    from frigate_learn import cli as cli_mod
+
+    golden = tmp_path / "data" / "golden" / "golden-v001"
+    (golden / "images").mkdir(parents=True)
+    (golden / "labels").mkdir(parents=True)
+    (golden / "dataset.yaml").write_text("path: .\ntrain: images\n")
+    from PIL import Image
+
+    Image.new("RGB", (320, 320), (10, 20, 30)).save(golden / "images" / "g0.jpg")
+    (golden / "labels" / "g0.txt").write_text("0 0.5 0.5 0.2 0.2\n")
+    (golden / "manifest.jsonl").write_text(
+        json.dumps({"sample_id": "g0", "image": "g0.jpg", "camera": "front"}) + "\n"
+    )
+
+    seen = {}
+
+    def _fake_background(config, *, names, **kwargs):
+        seen["names"] = list(names)
+
+    monkeypatch.setattr(cli_mod, "_background_benchmark", _fake_background)
+    monkeypatch.setattr(
+        "frigate_learn.evaluation.benchmark.latest_trained_run",
+        lambda config: (
+            "yolov8s-v005",
+            _Path("data/training/yolov8s-v005/weights/best.pt"),
+        ),
+    )
+    monkeypatch.setattr(cli_mod, "_require_ml", lambda: None)
+    monkeypatch.setattr(
+        "frigate_learn.training.candidates.resolve",
+        lambda name: type("C", (), {"weights": "w.pt", "name": name})(),
+    )
+
+    def _backend(weights, *, name=None, **kwargs):
+        return type("B", (), {"name": name or "yolov8s"})()
+
+    monkeypatch.setattr(
+        "frigate_learn.evaluation.backends.UltralyticsBackend", _backend
+    )
+
+    def _bench(backend, examples, **kwargs):
+        return type(
+            "R",
+            (),
+            {
+                "name": backend.name,
+                "map50": 0.9,
+                "recall": 0.8,
+                "latency_ms": 1.0,
+                "metrics": None,
+                "to_dict": lambda self: {"name": self.name},
+            },
+        )()
+
+    monkeypatch.setattr(
+        "frigate_learn.evaluation.benchmark.benchmark_candidate", _bench
+    )
+
+    cfg = tmp_path / "cfg.yaml"
+    make_config_file(cfg, CONFIG_BODY + 'evaluation:\n  candidates: ["yolov8s"]\n')
+    result = CliRunner().invoke(
+        cli, ["--config", str(cfg), "benchmark", "--background", "background"],
+        env={**dbenv, "FRIGATE_LEARN_CONFIG": str(cfg)},
+    )
+    assert result.exit_code == 0, result.output
+    assert seen["names"] == ["yolov8s", "yolov8s-v005"]

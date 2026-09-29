@@ -247,6 +247,117 @@ def collect(
         run_logger.removeHandler(tail_handler)
 
 
+# --- collect-background ----------------------------------------------------
+
+
+@cli.command("collect-background")
+@click.option("--from", "from_arg", default=None,
+              help="Start time: '7 days ago', '2026-09-01', ISO, ...")
+@click.option("--to", default=None, help="End time (default: now).")
+@click.option("--days", type=int, default=None,
+              help="Look back N days (default: collection.background.days).")
+@click.option("--camera", "cameras", multiple=True,
+              help="Camera (default: collection.background.cameras, else all).")
+@click.option("--label", "labels", multiple=True,
+              help="Label whose events provide the frames (default: collection.background.classes).")
+@click.option("--limit", type=int, default=None, help="Max events to pull frames from.")
+@click.option("--side", type=int, default=None, help="Force the tile side in pixels.")
+@click.option("--snapshot/--no-snapshot", "snapshot", default=None,
+              help="Also sample quiet moments from the cameras' recordings (default: "
+                   "collection.background.snapshot).")
+@click.option("--snapshot-seconds", type=float, default=None,
+              help="How long to sample the live feed (default: "
+                   "collection.background.snapshot_seconds).")
+@click.option("--snapshot-interval", type=float, default=None,
+              help="Seconds between live samples (default: "
+                   "collection.background.snapshot_interval).")
+@click.option("--quiet-seconds", type=float, default=None,
+              help="Skip a camera with an event inside this window (default: "
+                   "collection.background.quiet_seconds).")
+@click.option("--live-only", is_flag=True,
+              help="Skip the event-frame pass; sample the recordings only.")
+@click.pass_context
+def collect_background(
+    ctx: click.Context,
+    from_arg: str | None,
+    to: str | None,
+    days: int | None,
+    cameras: tuple[str, ...],
+    labels: tuple[str, ...],
+    limit: int | None,
+    side: int | None,
+    snapshot: bool | None,
+    snapshot_seconds: float | None,
+    snapshot_interval: float | None,
+    quiet_seconds: float | None,
+    live_only: bool,
+) -> None:
+    """Mine object-free, detector-shaped background tiles from camera frames.
+
+    The audit can only turn a detector *hit* into a hard negative, so a camera
+    whose plain background triggers a confident class keeps producing that
+    class out of nowhere. This mines the other half of the evidence: tiles of
+    those same cameras that contain nothing, which the dataset build then
+    writes as train-only empty-label images.
+
+    Event frames cover every camera that has events, but an event frame is by
+    definition a frame with an object in it: a close-up camera whose detections
+    span the frame has no empty region left to cut. --snapshot adds the second
+    source, the camera's recording at a moment when its event log is empty.
+    """
+    from .collection.background import BackgroundMiner
+
+    config = _load_config(ctx)
+    settings = config.collection.background
+    if days is not None:
+        settings.days = days
+    if cameras:
+        settings.cameras = list(cameras)
+    if labels:
+        settings.classes = list(labels)
+    if side is not None:
+        settings.side = side
+    if snapshot is not None:
+        settings.snapshot = snapshot
+    if snapshot_seconds is not None:
+        settings.snapshot_seconds = snapshot_seconds
+    if snapshot_interval is not None:
+        settings.snapshot_interval = snapshot_interval
+    if quiet_seconds is not None:
+        settings.quiet_seconds = quiet_seconds
+    if not settings.enabled:
+        settings.enabled = True
+
+    now = datetime.now(timezone.utc).timestamp()
+    if from_arg is not None:
+        from_ts = parse_time_arg(from_arg)
+    else:
+        from_ts = now - timedelta(days=settings.days).total_seconds()
+    to_ts = parse_time_arg(to) if to is not None else None
+    if to_ts is not None and to_ts <= from_ts:
+        raise click.ClickException("--to must be after --from")
+
+    database = _db(config)
+    miner = BackgroundMiner(config, database)
+    if live_only:
+        settings.snapshot = True
+        summary = miner.mine_live(cameras=list(cameras) or None, progress=info)
+    else:
+        summary = miner.mine(from_ts=from_ts, to_ts=to_ts, limit=limit, progress=info)
+    click.echo(
+        f"frames={summary.frames} tiles={summary.tiles} stored={summary.stored} "
+        f"skipped_overlap={summary.skipped_overlap} dup={summary.skipped_dup} "
+        f"cap={summary.skipped_cap} small={summary.skipped_small_frame} "
+        f"busy={summary.skipped_busy} fail={summary.failures}"
+    )
+    for camera, count in sorted(summary.per_camera.items()):
+        click.echo(f"  {camera:<24} {count}")
+    root = config.background_dir()
+    click.echo(f"Background set: {root} (manifest.jsonl, {summary.stored} new tiles)")
+    if summary.error:
+        raise click.ClickException(f"background mining failed: {summary.error}")
+
+
 # --- status ----------------------------------------------------------------
 
 
@@ -287,7 +398,7 @@ def status(ctx: click.Context) -> None:
         click.echo("  (none yet — run `frigate-learn collect`)")
 
 
-# --- inspection / triage ---------------------------------------------------
+# --- inspection ------------------------------------------------------------
 
 
 @cli.command()
@@ -296,7 +407,6 @@ def status(ctx: click.Context) -> None:
 @click.option("--days", type=int, default=None, help="Only samples newer than N days.")
 @click.option("--camera", "cameras", multiple=True, help="Camera (repeatable).")
 @click.option("--label", "labels", multiple=True, help="Label (repeatable).")
-@click.option("--quality", type=str, default=None, help="Only samples with this quality verdict.")
 @click.pass_context
 def inspect(
     ctx: click.Context,
@@ -304,7 +414,6 @@ def inspect(
     days: int | None,
     cameras: tuple[str, ...],
     labels: tuple[str, ...],
-    quality: str | None,
 ) -> None:
     """Inspect the collected dataset (terminal or static HTML report)."""
     from .inspect.report import collect_records, render_html_report
@@ -313,17 +422,11 @@ def inspect(
     database = _db(config)
     database.migrate()
 
-    if quality is not None:
-        from .inspect.triage import validate_quality
-
-        validate_quality(quality)
-
     records = collect_records(
         config, database,
         cameras=list(cameras) or None,
         days=days,
         labels=list(labels) or None,
-        quality=quality,
     )
     if html_path:
         from .inspect.report import ReportSummary
@@ -331,150 +434,21 @@ def inspect(
         summary: ReportSummary = render_html_report(records, html_path)
         click.echo(f"Report written: {summary.out_dir / 'index.html'}")
         click.echo(f"Frames: {summary.total} | cameras: {', '.join(summary.cameras)}")
-        click.echo("Review in a browser, then mark frames with `triage` commands.")
+        click.echo("Open it in a browser to review the collected detections.")
         return
 
     if not records:
         click.echo("No matching samples. Run `frigate-learn collect` first.")
         return
     for rec in records[:50]:
-        q = rec.quality or "unset"
         ts = datetime.fromtimestamp(rec.timestamp, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
         score = rec.score if rec.score is not None else 0.0
         click.echo(
             f"{rec.sample_id[:8]}  {rec.camera:<14} {rec.label or '?':<12} "
-            f"({score:.2f})  {ts}  q={q}"
+            f"({score:.2f})  {ts}"
         )
     if len(records) > 50:
         click.echo(f"... and {len(records) - 50} more (use --html for the full gallery).")
-
-
-@cli.group()
-def triage() -> None:
-    """Set/clear human quality verdicts on samples (useful|bad|duplicate|ignore)."""
-
-
-@triage.command("set")
-@click.argument("sample_id")
-@click.argument("quality", type=click.Choice(sorted({"useful", "bad", "duplicate", "ignore"})))
-@click.pass_context
-def triage_set(ctx: click.Context, sample_id: str, quality: str) -> None:
-    """Set the quality verdict for one sample."""
-    from .inspect.triage import set_sample_quality
-
-    config = _load_config(ctx)
-    if not set_sample_quality(config, _db(config), sample_id, quality):
-        raise click.ClickException(f"unknown sample id: {sample_id}")
-    click.echo(f"{sample_id[:8]} -> {quality}")
-
-
-@triage.command("unset")
-@click.argument("sample_id")
-@click.pass_context
-def triage_unset(ctx: click.Context, sample_id: str) -> None:
-    """Clear the quality verdict for one sample."""
-    from .inspect.triage import unset_quality
-
-    config = _load_config(ctx)
-    if not unset_quality(config, _db(config), sample_id):
-        raise click.ClickException(f"unknown sample id: {sample_id}")
-    click.echo(f"{sample_id[:8]} -> unset")
-
-
-@triage.command("batch")
-@click.argument("quality", type=click.Choice(sorted({"useful", "bad", "duplicate", "ignore"})))
-@click.option("--clear", is_flag=True, help="Clear quality instead of setting it.")
-@click.option("--camera", "cameras", multiple=True)
-@click.option("--days", type=int, default=None)
-@click.option("--label", "labels", multiple=True)
-@click.option("--limit", type=int, default=None)
-@click.pass_context
-def triage_batch(
-    ctx: click.Context,
-    quality: str,
-    clear: bool,
-    cameras: tuple[str, ...],
-    days: int | None,
-    labels: tuple[str, ...],
-    limit: int | None,
-) -> None:
-    """Set (or --clear) the quality verdict across a filtered batch."""
-    from .inspect.triage import set_batch_quality
-
-    config = _load_config(ctx)
-    updated = set_batch_quality(
-        config, _db(config), quality,
-        cameras=list(cameras) or None, days=days, labels=list(labels) or None,
-        limit=limit, clear=clear,
-    )
-    click.echo(f"Updated {updated} sample(s).")
-
-
-# --- verification ----------------------------------------------------------
-
-
-@cli.command()
-@click.option("--force", is_flag=True, help="Re-verify samples already annotated.")
-@click.option("--limit", type=int, default=None)
-@click.option("--camera", "cameras", multiple=True)
-@click.option("--label", "labels", multiple=True)
-@click.option("--days", type=int, default=None)
-@click.option(
-    "--since",
-    default=None,
-    help="ISO created_at floor (e.g. 2026-09-14T00:00:00+00:00) to verify only samples collected after.",
-)
-@click.pass_context
-def verify(
-    ctx: click.Context,
-    force: bool,
-    limit: int | None,
-    cameras: tuple[str, ...],
-    labels: tuple[str, ...],
-    days: int | None,
-    since: str | None,
-) -> None:
-    """Verify unverified samples with the VLM; writes verified annotations.
-
-    VLM failures are dropped (sample quality -> ``bad``) so they never block a
-    build or get re-submitted; rescue them later with ``triage set``.
-    """
-    from .annotation.verifier import Verifier
-
-    config = _load_config(ctx)
-    if not config.vlm.enabled or not config.vlm.base_url:
-        raise click.ClickException(
-            "vlm.enabled=false or vlm.base_url missing in config; set both to verify."
-        )
-    database = _db(config)
-    database.migrate()
-    job_id = str(uuid.uuid4())
-    db_path = str(config.database_path())
-    run_logger = get_logger("frigate_learn")
-    tail_handler = JobLogTailHandler(db_path, job_id)
-    run_logger.addHandler(tail_handler)
-    try:
-        summary = Verifier(config, database, job_id=job_id).verify(
-            force=force, limit=limit,
-            cameras=list(cameras) or None, labels=list(labels) or None, days=days,
-            since=since,
-        )
-        info(
-            "verify finished",
-            processed=summary.processed,
-            annotated=summary.annotated,
-            skipped=summary.skipped,
-            failed=summary.failed,
-            dropped=summary.dropped,
-            objects=summary.objects_written,
-        )
-    except Exception as exc:
-        info("verify failed", error=str(exc))
-        raise
-    finally:
-        run_logger.removeHandler(tail_handler)
-    if summary.error:
-        raise click.ClickException(f"verify failed: {summary.error}")
 
 
 # --- dataset management ----------------------------------------------------
@@ -489,9 +463,13 @@ def dataset() -> None:
 @click.argument("version")
 @click.option("--camera", "cameras", multiple=True)
 @click.option("--label", "labels", multiple=True)
-@click.option("--quality", default=None, help="Only samples with this verdict (default: useful/unset).")
 @click.option("--include-unverified", is_flag=True, help="Also write samples labeled only by Frigate (default: verified-only).")
+@click.option("--include-unaudited", is_flag=True, help="Also write samples without/with a DROP audit decision (default: audited KEEP samples only).")
+@click.option("--no-hard-negatives", is_flag=True, help="Suppress VLM-confirmed false-positive crops (default: train-only empty-label images when audited-only).")
+@click.option("--no-background-negatives", is_flag=True, help="Suppress mined background tiles and Frigate-marked false-positive events (default: train-only empty-label images, capped by --background-ratio).")
+@click.option("--background-ratio", type=float, default=None, help="Background negatives as a fraction of emitted positives (default: dataset.background_ratio).")
 @click.option("--max-per-class", type=int, default=None)
+@click.option("--max-images", type=int, default=None, help="Stop after N emitted images (deterministic first-N of the sorted rows).")
 @click.option("--seed", default=None)
 @click.option(
     "--since",
@@ -505,9 +483,13 @@ def dataset_build(
     version: str,
     cameras: tuple[str, ...],
     labels: tuple[str, ...],
-    quality: str | None,
     include_unverified: bool,
+    include_unaudited: bool,
+    no_hard_negatives: bool,
+    no_background_negatives: bool,
+    background_ratio: float | None,
     max_per_class: int | None,
+    max_images: int | None,
     seed: str | None,
     since: str | None,
     overwrite: bool,
@@ -522,9 +504,13 @@ def dataset_build(
         version,
         cameras=list(cameras) or None,
         labels=list(labels) or None,
-        quality=quality,
         verified_only=not include_unverified,
+        audited_only=not include_unaudited,
+        hard_negatives=not no_hard_negatives,
+        background_negatives=not no_background_negatives,
+        background_ratio=background_ratio,
         max_per_class=max_per_class,
+        max_images=max_images,
         seed=seed,
         since=since,
         overwrite=overwrite,
@@ -532,8 +518,11 @@ def dataset_build(
     split = ", ".join(f"{s}={c}" for s, c in summary.split_counts.items())
     click.echo(
         f"Built {version}: total={summary.total} written={summary.images_written} "
-        f"verified={summary.verified} skipped(no_box={summary.skipped_no_box} "
-        f"class={summary.skipped_class} cap={summary.skipped_cap})"
+        f"hn={summary.hard_negatives} bg={summary.background_negatives} "
+        f"verified={summary.verified} "
+        f"skipped(no_box={summary.skipped_no_box} "
+        f"class={summary.skipped_class} cap={summary.skipped_cap} "
+        f"dup={summary.skipped_dup})"
     )
     click.echo(f"Splits: {split or 'none'}")
     click.echo(f"Root: {summary.root}")
@@ -671,6 +660,16 @@ def _require_ml() -> None:
               help="Candidate to benchmark (default: config evaluation.candidates).")
 @click.option("--golden-version", default=None, help="Golden dataset version.")
 @click.option("--limit", type=int, default=None, help="Cap the number of golden examples.")
+@click.option("--confidence", type=float, default=None,
+              help="Detector confidence floor (default: config evaluation.confidence).")
+@click.option("--background", "background_set", default=None,
+              help="Also score this object-free background set (default: config evaluation.background_set).")
+@click.option("--no-background", "no_background", is_flag=True,
+              help="Skip the background pass even when evaluation.background_set is set.")
+@click.option("--background-conf-floor", type=float, default=None,
+              help="Confidence floor for the background pass (default: config).")
+@click.option("--background-recall-budget", type=float, default=None,
+              help="Max recall a recommended per-class min_confidence may cost (default: config).")
 @click.option("--dry-run", is_flag=True, help="Dry-run: write results without loading models.")
 @click.pass_context
 def benchmark(
@@ -678,6 +677,11 @@ def benchmark(
     candidates: tuple[str, ...],
     golden_version: str | None,
     limit: int | None,
+    confidence: float | None,
+    background_set: str | None,
+    no_background: bool,
+    background_conf_floor: float | None,
+    background_recall_budget: float | None,
     dry_run: bool,
 ) -> None:
     """Benchmark candidates on the golden dataset; write benchmark-results.json."""
@@ -688,15 +692,15 @@ def benchmark(
         golden_to_examples,
         latest_trained_run,
         results_to_json,
+        weights_for,
     )
     from .evaluation.golden import GoldenDataset
-    from .training.candidates import resolve as resolve_candidate
 
     config = _load_config(ctx)
-    database = _db(config)
     golden = GoldenDataset.load(
         config.golden_dir() / (golden_version or config.evaluation.golden_dataset)
     )
+    conf = config.evaluation.confidence if confidence is None else confidence
     examples = golden_to_examples(golden, config.classes, limit=limit)
     if not examples:
         raise click.ClickException(f"golden {golden.root} has no usable examples")
@@ -704,24 +708,30 @@ def benchmark(
 
     results = []
     for name in names:
-        spec = resolve_candidate(name)
+        try:
+            weights = weights_for(name, config)
+        except KeyError as exc:
+            raise click.ClickException(
+                f"{exc.args[0]}; a trained run is benchmarked automatically, "
+                f"so it does not need to be passed here"
+            ) from exc
         if dry_run:
             result = benchmark_candidate(
-                _DryBackend(spec.name),
+                _DryBackend(name),
                 examples, version=golden.root.name, kind="golden",
-                config=BenchmarkConfig(classes=list(config.classes)),
+                config=BenchmarkConfig(classes=list(config.classes), confidence=conf),
             )
             result.metrics.latency_ms = 0.0
             results.append(result)
             continue
         _require_ml()
         backend = UltralyticsBackend(
-            spec.weights, imgsz=config.training.image_size, device=config.training.device
+            weights, imgsz=config.training.image_size, device=config.training.device
         )
         results.append(
             benchmark_candidate(
                 backend, examples, version=golden.root.name, kind="golden",
-                config=BenchmarkConfig(classes=list(config.classes)),
+                config=BenchmarkConfig(classes=list(config.classes), confidence=conf),
             )
         )
     if not dry_run:
@@ -741,7 +751,7 @@ def benchmark(
                     examples,
                     version=golden.root.name,
                     kind="golden",
-                    config=BenchmarkConfig(classes=list(config.classes)),
+                    config=BenchmarkConfig(classes=list(config.classes), confidence=conf),
                 )
             )
     out_path = config.resolve(config.data.root, "benchmark-results.json")
@@ -753,6 +763,84 @@ def benchmark(
             f"[{marker}] {r.name:<10} mAP50={r.map50:.3f} recall={r.recall:.3f} "
             f"latency={latency:.1f}ms"
         )
+    click.echo(f"Wrote {out_path}")
+    if not no_background:
+        _background_benchmark(
+            config,
+            set_name=background_set,
+            names=[r.name for r in results],
+            conf_floor=(
+                config.evaluation.background_conf_floor
+                if background_conf_floor is None
+                else background_conf_floor
+            ),
+            recall_budget=(
+                config.evaluation.background_recall_budget
+                if background_recall_budget is None
+                else background_recall_budget
+            ),
+            golden=golden,
+        )
+
+
+def _background_benchmark(config, *, set_name, names, conf_floor, recall_budget, golden):
+    """Score the object-free background set and report per-class advice.
+
+    The golden labels are what make the per-class ``min_confidence`` advice
+    trustworthy: a threshold is only worth recommending if it costs no real
+    detections, and only the golden set knows what the real detections are.
+    """
+    from .evaluation.background import (
+        BackgroundSet,
+        evaluate_background,
+        results_to_json as background_to_json,
+    )
+    from .evaluation.backends import UltralyticsBackend
+    from .evaluation.benchmark import weights_for
+
+    if set_name is None:
+        root = config.background_set_dir()
+    else:
+        root = config.resolve(config.data.root, set_name)
+    if root is None or not root.is_dir():
+        click.echo(f"background set not found: {root}")
+        return
+    bg_set = BackgroundSet.load(root)
+    if not len(bg_set):
+        click.echo(f"background set empty: {root}")
+        return
+    _require_ml()
+    metrics = []
+    for name in names:
+        try:
+            weights = weights_for(name, config)
+        except KeyError as exc:
+            raise click.ClickException(str(exc)) from exc
+        backend = UltralyticsBackend(
+            weights,
+            imgsz=config.training.image_size,
+            device=config.training.device,
+            name=name,
+        )
+        metrics.append(
+            evaluate_background(
+                backend,
+                bg_set,
+                conf_floor=conf_floor,
+                golden=golden,
+                classes=list(config.classes),
+                recall_budget=recall_budget,
+            )
+        )
+    out_path = config.resolve(config.data.root, "background-results.json")
+    background_to_json(metrics, out_path)
+    for m in metrics:
+        click.echo(
+            f"[background] {m.name:<10} fp/image={m.fp_per_image:.4f} "
+            f"images={m.images} classes={','.join(sorted(m.per_class)) or 'none'}"
+        )
+        for label, advice in sorted(m.thresholds.items()):
+            click.echo(f"    {label:<10} {advice.describe(recall_budget)}")
     click.echo(f"Wrote {out_path}")
 
 
@@ -776,7 +864,18 @@ class _DryBackend:
 @click.option("--epochs", type=int, default=None)
 @click.option("--imgsz", type=int, default=None)
 @click.option("--batch", type=int, default=None)
-@click.option("--device", default=None)
+@click.option(
+    "--device",
+    default=None,
+    help="Training device: auto (default), mps, cuda, cuda:0, cpu. "
+         "'auto' picks the best accelerator present (cuda, then mps, then cpu).",
+)
+@click.option(
+    "--mps",
+    is_flag=True,
+    default=False,
+    help="Train on Apple Metal (MPS); warns and falls back if unavailable.",
+)
 @click.option("--freeze", type=int, default=None)
 @click.option("--dry-run", "dry_run", flag_value=True, default=True, help="Dry-run (default).")
 @click.option("--real", "dry_run", flag_value=False, help="Actually train (needs ultralytics).")
@@ -789,12 +888,17 @@ def train(
     imgsz: int | None,
     batch: int | None,
     device: str | None,
+    mps: bool,
     freeze: int | None,
     dry_run: bool,
 ) -> None:
     """Train MODEL on a built DATASET_VERSION (e.g. yolov8n v001)."""
     from .training.trainer import Trainer
 
+    if mps and device:
+        raise click.UsageError("--mps and --device are mutually exclusive; use one or the other")
+    if mps:
+        device = "mps"
     config = _load_config(ctx)
     if not dry_run:
         _require_ml()
@@ -822,6 +926,7 @@ def gate(ctx: click.Context, results_path: str | None, baseline: str) -> None:
     """Evaluate benchmark results against the deployment envelope; record verdicts."""
     from .evaluation.benchmark import results_from_json
     from .evaluation.gate import evaluate_gate, record_deployment
+    from .run import _load_background
 
     config = _load_config(ctx)
     database = _db(config)
@@ -833,8 +938,13 @@ def gate(ctx: click.Context, results_path: str | None, baseline: str) -> None:
     baseline_result = next((r for r in results if r.name == baseline), None)
     for r in results:
         ref = baseline_result if r.name != baseline else None
-        res = evaluate_gate(r, config.deployment, ref)
-        record_deployment(config, database, r, res, version=r.version)
+        res = evaluate_gate(
+            r, config.deployment, ref, background=_load_background(config, {}, r.name)
+        )
+        record_deployment(
+            config, database, r, res, version=r.version,
+            background=_load_background(config, {}, r.name),
+        )
         click.echo(f"[{'PASS' if res.passed else 'FAIL'}] {r.name}" + ("  (baseline)" if r.name == baseline else ""))
         for reason in res.reasons:
             click.echo(f"    - {reason}")
@@ -910,6 +1020,11 @@ def deploy(
 @click.option("--real", "no_dry_run", is_flag=True, help="Turn off dry-run default.")
 @click.option("--keep-going", is_flag=True, help="Continue past a failed stage.")
 @click.option("--days", type=int, default=None, help="Look back N days for collection.")
+@click.option(
+    "--device",
+    default=None,
+    help="Training device for the train stage: auto (default), mps, cuda, cuda:0, cpu.",
+)
 @click.pass_context
 def run(
     ctx: click.Context,
@@ -919,8 +1034,9 @@ def run(
     no_dry_run: bool,
     keep_going: bool,
     days: int | None,
+    device: str | None,
 ) -> None:
-    """Run the automated learning pipeline (collect → verify → build → train → benchmark → gate → deploy)."""
+    """Run the automated learning pipeline (collect → build → benchmark-before → train → benchmark → gate → deploy)."""
     from .run import PIPELINE, run_pipeline
 
     config = _load_config(ctx)
@@ -933,7 +1049,7 @@ def run(
     dry = dry_run and not no_dry_run
     reports = run_pipeline(
         config, database, steps=selected, until=until, dry_run=dry,
-        keep_going=keep_going, days=days,
+        keep_going=keep_going, days=days, device=device,
     )
     for report in reports:
         marker = {"executed": "ok ", "skipped": "-- ", "failed": "ERR"}[report.status]

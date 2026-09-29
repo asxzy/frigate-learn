@@ -163,7 +163,6 @@ def _seed_db(db, image_path) -> None:
                 frigate_y1=0.05,
                 frigate_x2=0.6,
                 frigate_y2=0.8,
-                quality="useful",
                 status="collected",
                 verified=1,
                 created_at="2026-09-09T00:00:00+00:00",
@@ -182,7 +181,6 @@ def _seed_db(db, image_path) -> None:
                 id="s3",
                 camera="back",
                 timestamp=100.0,
-                quality="bad",
                 status="imported",
                 verified=0,
                 created_at="2026-09-09T00:00:02+00:00",
@@ -271,13 +269,8 @@ def test_overview(seeded):
         "total": 3,
         "verified": 1,
         "unverified": 2,
-        "quality_useful": 1,
-        "quality_bad": 1,
-        "quality_duplicate": 0,
-        "quality_ignore": 0,
     }
     assert result["cameras"] == ["back", "front"]
-    assert result["vlm_enabled"] is False
     assert result["disk_free_bytes"] > 0
     assert result["next_build_version"] == "v003"
     assert result["pipeline"][0]["id"] == "j1"
@@ -343,18 +336,6 @@ def test_deployments_corrupt_metrics_returns_none(tmp_path):
     assert row["metrics"] is None
     assert row["reasons"] == ["ok"]
     db.dispose()
-
-
-def test_quality_counts(seeded):
-    _, db = seeded
-    result = queries.quality_counts(db)
-    assert result["total"] == 3
-    assert result["verified"] == 1
-    assert result["unverified"] == 2
-    assert result["by_quality"] == {"useful": 1, "bad": 1, "duplicate": 0, "ignore": 0}
-    assert result["per_class"] == {"person": 1}
-    assert result["one_class_boxes"] == 1
-    assert result["problematic"] == 1
 
 
 def test_datasets(seeded):
@@ -531,7 +512,6 @@ def test_samples_all(seeded):
     assert s1["timestamp"] == 300.0
     assert s1["label"] == "person"
     assert s1["score"] == 0.9
-    assert s1["quality"] == "useful"
     assert s1["status"] == "collected"
     assert s1["verified"] == 1
     assert s1["has_image"] is True
@@ -546,7 +526,6 @@ def test_samples_all(seeded):
 def test_samples_filters(seeded):
     _, db = seeded
     assert [s["id"] for s in queries.samples(db, verified=1)["samples"]] == ["s1"]
-    assert [s["id"] for s in queries.samples(db, quality="bad")["samples"]] == ["s3"]
     assert {s["id"] for s in queries.samples(db, camera="front")["samples"]} == {"s1", "s2"}
     assert [s["id"] for s in queries.samples(db, status="imported")["samples"]] == ["s3"]
 
@@ -1142,15 +1121,6 @@ def test_api_deployments(tmp_path):
     assert body["deployments"][0]["model_name"] == "yolov8n"
 
 
-def test_api_quality(tmp_path):
-    c, _ = _api_client(tmp_path)
-    r = c.get("/api/quality")
-    assert r.status_code == 200
-    body = r.json()
-    assert body["total"] == 3
-    assert body["verified"] == 1
-
-
 def test_api_datasets(tmp_path):
     c, _ = _api_client(tmp_path)
     r = c.get("/api/datasets")
@@ -1212,9 +1182,6 @@ def test_api_samples(tmp_path):
 def test_api_samples_filters(tmp_path):
     c, _ = _api_client(tmp_path)
     r = c.get("/api/samples?verified=1")
-    assert r.status_code == 200
-    assert r.json()["total"] == 1
-    r = c.get("/api/samples?quality=bad")
     assert r.status_code == 200
     assert r.json()["total"] == 1
     r = c.get("/api/samples?camera=back")
@@ -1388,27 +1355,6 @@ def test_api_jobs_audit_409_while_pipeline_running(tmp_path, monkeypatch):
     event.set()
 
 
-def test_api_samples_quality_valid(tmp_path, monkeypatch):
-    c, _ = _api_client(tmp_path, monkeypatch)
-    r = c.post("/api/samples/s1/quality", json={"quality": "bad"})
-    assert r.status_code == 200
-    body = r.json()
-    assert body["sample"]["quality"] == "bad"
-    assert body["sample"]["id"] == "s1"
-
-
-def test_api_samples_quality_invalid(tmp_path, monkeypatch):
-    c, _ = _api_client(tmp_path, monkeypatch)
-    r = c.post("/api/samples/s1/quality", json={"quality": "invalid"})
-    assert r.status_code == 400
-
-
-def test_api_samples_quality_unknown_sample(tmp_path, monkeypatch):
-    c, _ = _api_client(tmp_path, monkeypatch)
-    r = c.post("/api/samples/does-not-exist/quality", json={"quality": "useful"})
-    assert r.status_code == 404
-
-
 def test_api_image(tmp_path, monkeypatch):
     c, cfg = _api_client(tmp_path, monkeypatch)
     r = c.get("/images/s1")
@@ -1480,15 +1426,6 @@ def test_api_jobs_run_dry_run_string(tmp_path, monkeypatch):
     assert r.status_code == 422
 
 
-def test_api_samples_quality_malformed_json(tmp_path, monkeypatch):
-    c, _ = _api_client(tmp_path, monkeypatch)
-    r = c.post(
-        "/api/samples/s1/quality",
-        content="{invalid json",
-        headers={"content-type": "application/json"},
-    )
-    assert r.status_code == 422
-
 # --- Audit (SAM + VLM reconciliation) view ---
 
 
@@ -1502,7 +1439,7 @@ def _write_audit_decision(root, sample_id, status, *, reason=None, label="person
     )
     if vlm is None:
         vlm_block = (
-            {"bbox_covers_object": True, "class_label": label}
+            {"agree": {"label_agrees": True, "box_covers_object": True}}
             if status == "KEEP"
             else {"error": "transport"}
         )
@@ -1560,8 +1497,11 @@ def _seed_audit_tree(tmp_path):
     root = tmp_path / "audit"
     _write_audit_decision(root, "s1", "KEEP", label="person")
     _write_audit_decision(
-        root, "s2", "DROP", reason="vlm_conditions", label="car",
-        vlm={"bbox_covers_object": True, "class_label": ""},
+        root, "s2", "DROP", reason="verified_false_positive", label="car",
+        vlm={
+            "agree": {"label_agrees": False, "box_covers_object": True},
+            "presence": {"object_present": False},
+        },
         failing=["object_present"],
     )
     _write_audit_decision(root, "s3", "PENDING", reason="vlm_failure", label="person")
@@ -1711,7 +1651,7 @@ def test_api_audit_detail_and_images(tmp_path):
     assert s2["has_sam"] is True
     assert s2["has_vlm"] is True
     assert s2["vlm_error"] is None
-    assert s2["decision"]["reason"] == "vlm_conditions"
+    assert s2["decision"]["reason"] == "verified_false_positive"
     assert s2["decision"]["failing_conditions"] == ["object_present"]
     assert s2["artifacts"] == {"reconciliation": None, "vlm": None, "mask": None}
 
@@ -1813,3 +1753,97 @@ def test_audit_source_extra_handles_nested_and_merged(tmp_path):
     assert item["source_extra"]["mode"] == "merged"
     assert item["source_extra"]["event_id"] == "en1"
     assert "extra" not in item["source_extra"]
+
+
+def test_sample_sources_lists_distinct_sources(seeded):
+    from frigate_learn.models import Sample, utcnow
+
+    _, db = seeded
+    assert queries.sample_sources(db) == {"sources": [{"source": "frigate", "count": 3}]}
+    with db.session() as s:
+        s.add(
+            Sample(
+                id="bg1", camera="front", timestamp=400.0, event_id=None, frame_index=0,
+                image_path="/tmp/bg1.jpg", image_hash="h", source="background",
+                status="collected", created_at=utcnow(),
+            )
+        )
+        s.commit()
+    assert queries.sample_sources(db)["sources"] == [
+        {"source": "background", "count": 1}, {"source": "frigate", "count": 3},
+    ]
+
+
+def test_samples_source_filter(seeded):
+    from frigate_learn.models import Sample, utcnow
+
+    _, db = seeded
+    with db.session() as s:
+        s.add(
+            Sample(
+                id="bg1", camera="front", timestamp=400.0, event_id=None, frame_index=0,
+                image_path="/tmp/bg1.jpg", image_hash="h", source="background",
+                status="collected", created_at=utcnow(),
+            )
+        )
+        s.commit()
+    assert [s["id"] for s in queries.samples(db, source="background")["samples"]] == ["bg1"]
+    assert {s["id"] for s in queries.samples(db, source="frigate")["samples"]} == {
+        "s1", "s2", "s3",
+    }
+    assert queries.samples(db, source="frigate_fp")["total"] == 0
+    assert queries.samples(db, source="background")["samples"][0]["source"] == "background"
+
+
+def test_background_endpoint_reports_missing_set(tmp_path):
+    cfg = build_config({"data": {"root": "data"}}, tmp_path)
+    result = queries.background(cfg)
+    assert result["set"]["configured"] is False
+    assert result["set"]["exists"] is False
+    assert result["results"] == []
+    assert result["limits"]["max_background_fp_per_image"] is None
+
+
+def test_background_endpoint_counts_tiles_and_results(tmp_path):
+    import json
+
+    from frigate_learn.evaluation.background import (
+        BackgroundMetrics,
+        results_to_json as bg_to_json,
+    )
+
+    cfg = build_config(
+        {"data": {"root": "data"}, "evaluation": {"background_set": "background"}}, tmp_path
+    )
+    root = cfg.background_dir()
+    (root / "images").mkdir(parents=True, exist_ok=True)
+    (root / "images" / "t0.jpg").write_bytes(b"x")
+    (root / "manifest.jsonl").write_text(
+        json.dumps({"sample_id": "b0", "image": "images/t0.jpg", "camera": "cat_cam"})
+        + "\n"
+        + json.dumps({"sample_id": "b1", "image": "images/missing.jpg", "camera": "front"})
+        + "\n",
+        encoding="utf-8",
+    )
+    out = cfg.resolve(cfg.data.root, "background-results.json")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    bg_to_json([BackgroundMetrics("yolov8n", "background", 10, 0.05, 4, {"cat": 4})], out)
+
+    result = queries.background(cfg)
+    assert result["set"]["configured"] is True
+    assert result["set"]["exists"] is True
+    assert result["set"]["images"] == 1  # the row whose image is gone does not count
+    assert result["set"]["cameras"] == ["cat_cam"]
+    assert result["results"][0]["name"] == "yolov8n"
+    assert result["results"][0]["fp_per_image"] == pytest.approx(0.4)
+    assert result["results"][0]["per_class"] == {"cat": 4}
+    assert result["results_updated_at"] is not None
+
+
+def test_background_api_routes(tmp_path):
+    c = make_client(tmp_path)
+    r = c.get("/api/background")
+    assert r.status_code == 200
+    assert r.json()["set"]["configured"] is False
+    assert c.get("/api/samples/sources").status_code == 200
+    assert c.get("/api/samples?source=background").json()["total"] == 0

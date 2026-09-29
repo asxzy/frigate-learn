@@ -12,6 +12,19 @@ from pathlib import Path
 
 from .benchmark import DEFAULT_CONFIDENCE, ModelBackend, Prediction
 
+# "auto" is a training-side sentinel (training.device resolver); ultralytics'
+# select_device would raise "Invalid CUDA 'device=auto'". Benchmarks keep
+# ultralytics' own choice — cuda-else-cpu, never an auto-picked mps — because
+# latency_ms feeds the deployment gate, and that number must stay comparable
+# across runs and machines. An explicit `device: mps` is still honored.
+_BENCH_AUTO = frozenset({"", "auto", "-1", "none"})
+
+
+def _bench_device(device: str | None) -> str | None:
+    if device is None:
+        return None
+    return None if device.strip().lower() in _BENCH_AUTO else device
+
 
 class UltralyticsBackend(ModelBackend):
     """Wraps an ultralytics ``YOLO`` model (auto-downloaded on first use)."""
@@ -26,7 +39,7 @@ class UltralyticsBackend(ModelBackend):
     ) -> None:
         self.weights = weights
         self.imgsz = imgsz
-        self.device = device
+        self.device = _bench_device(device)
         self._name = name or Path(weights).stem
         self._model = None
 

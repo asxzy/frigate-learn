@@ -23,6 +23,8 @@ from .snapshots import (
     clean_snapshot_params,
     clean_snapshot_url,
     motion_activity_url,
+    recording_snapshot_params,
+    recording_snapshot_url,
     region_crop_params,
     review_preview_url,
 )
@@ -321,6 +323,12 @@ class FrigateClient:
 
         Used mainly for standalone event inspection; the collector prefers the
         review-driven path (review -> event ids -> event detail).
+
+        ``before`` is the pagination cursor, not a window bound: it is always
+        sent, and ``after`` is only sent when ``before`` is None. Passing both
+        therefore asks for "the newest events older than before" and silently
+        drops the lower bound, so a caller that wants a window must pass
+        ``after`` alone.
         """
         page = min(page_size, limit) if limit else page_size
         cursor = before
@@ -374,26 +382,78 @@ class FrigateClient:
             url=f"/api/events/{event_id}",
         )
 
+    def get_camera_frame_sizes(self) -> dict[str, tuple[int, int]]:
+        """Per-camera detect resolution: the frame event boxes normalize against."""
+        payload = self._get_json("/api/config")
+        if not isinstance(payload, dict):
+            return {}
+        sizes: dict[str, tuple[int, int]] = {}
+        for name, node in (payload.get("cameras") or {}).items():
+            if not isinstance(node, dict):
+                continue
+            detect = node.get("detect") or {}
+            width = detect.get("width")
+            height = detect.get("height")
+            if isinstance(width, int) and isinstance(height, int) and width > 0 and height > 0:
+                sizes[str(name)] = (width, height)
+        return sizes
+
     # --- media downloads --------------------------------------------------
 
     def download_clean_snapshot(
-        self, event_id: str, output_path: Any, timestamp: float | None = None
+        self,
+        event_id: str,
+        output_path: Any,
+        timestamp: float | None = None,
+        width: int | None = None,
+        height: int | None = None,
     ) -> str:
         """Download the clean (unannotated) snapshot for an event.
 
         Frigate 0.18 has no ``snapshot-clean.webp`` endpoint; the clean frame is
         ``/api/events/{id}/snapshot.jpg?bbox=0&timestamp=0`` (see snapshots.py).
         ``timestamp`` selects a specific frame in the event for temporal
-        sampling; ``None``/0 keeps the default behavior. Returns the path written.
+        sampling; ``None``/0 keeps the default behavior. ``width``/``height``
+        ask the server to render the frame at a given size — the background
+        miner passes the camera's detect resolution so its tiles are cut in the
+        same pixel space the server region crop uses. Returns the path written.
         """
         params = clean_snapshot_params()
         if timestamp is not None and timestamp > 0:
             # 0.18 parses timestamp as int; floats get 422.
             params["timestamp"] = int(timestamp)
+        if width:
+            params["width"] = int(width)
+        if height:
+            params["height"] = int(height)
         return self._download(
             clean_snapshot_url(event_id),
             output_path,
             params=params,
+            timeout=self.timeout,
+        )
+
+    def download_recording_snapshot(
+        self,
+        camera: str,
+        frame_time: float,
+        output_path: Any,
+        height: int | None = None,
+    ) -> str:
+        """Download the camera's recorded frame at ``frame_time``.
+
+        This is the only frame source Frigate 0.18 serves that is not tied to an
+        event, so it is the only place a genuinely empty background can be read:
+        an event snapshot is by definition a frame with an object in it, and a
+        camera whose detections fill the frame (a close-up cat cam) therefore
+        has no background there at all. The background miner uses this to sample
+        quiet moments, and checks the event log for the same window before
+        trusting a tile. Returns the path written.
+        """
+        return self._download(
+            recording_snapshot_url(camera, frame_time),
+            output_path,
+            params=recording_snapshot_params(height=int(height) if height else None),
             timeout=self.timeout,
         )
 
@@ -489,5 +549,122 @@ class FrigateClient:
             )
         return parse_motion_activity(payload)
 
+    # --- config push lane (Frigate+ model-deploy contract) ---------------
 
-__all__ = ["FrigateClient", "FrigateAPIError"]
+    def _push(
+        self,
+        method: str,
+        path: str,
+        *,
+        json_body: dict[str, Any] | list[Any] | None = None,
+        raw_body: str | bytes | None = None,
+        content_type: str | None = None,
+        params: dict[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> httpx.Response:
+        """Body-bearing sibling of :meth:`_request` (config save / restart).
+
+        Frigate's model-deploy surface has no "upload" verb: a trained model is
+        activated by writing config (``POST /api/config/save`` raw YAML body via
+        the Plus ``model_cache`` contract) and, when requested, restarting. This
+        mirrors the existing retry/backoff policy so the push lane degrades the
+        same way the collection lane does.
+        """
+        url = self._url(path)
+        headers = self._headers()
+        if content_type:
+            headers["Content-Type"] = content_type
+        if json_body is not None:
+            data = json.dumps(json_body)
+        else:
+            data = raw_body if isinstance(raw_body, bytes) else raw_body.encode("utf-8") if raw_body is not None else None
+        attempt = 0
+        while True:
+            try:
+                response = self._client.request(
+                    method,
+                    url,
+                    headers=headers,
+                    params=params,
+                    data=data,
+                    timeout=timeout or self.timeout,
+                )
+            except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout) as exc:
+                if attempt < self.max_retries:
+                    attempt += 1
+                    debug(
+                        "frigate push retrying",
+                        method=method,
+                        path=path,
+                        attempt=attempt,
+                        reason=str(exc),
+                    )
+                    self._backoff(attempt)
+                    continue
+                raise FrigateAPIError(
+                    f"transport error contacting Frigate: {exc}",
+                    url=url,
+                    retryable=True,
+                ) from exc
+            if response.status_code in _RETRYABLE_STATUS and attempt < self.max_retries:
+                attempt += 1
+                debug("frigate push retrying", method=method, path=path, attempt=attempt, status=response.status_code)
+                self._backoff(attempt)
+                continue
+            if response.status_code >= 400:
+                detail = self._error_detail(response)
+                raise FrigateAPIError(
+                    detail or "Frigate API error",
+                    status_code=response.status_code,
+                    url=url,
+                    retryable=response.status_code in _RETRYABLE_STATUS,
+                )
+            return response
+
+    def get_config_raw(self) -> str:
+        """Current Frigate 0.18 config as raw YAML (``GET /api/config/raw``).
+
+        Used to verify a pushed model lane actually reached a running Frigate,
+        and to diff what the collector already assumes about the detect/scene.
+        """
+        response = self._push("GET", "/api/config/raw")
+        text = response.text
+        if not text:
+            raise FrigateAPIError("empty /api/config/raw response", url="/api/config/raw")
+        return text
+
+    def set_config(
+        self, raw_yaml: str, *, save_option: str = "save", content_type: str = "text/plain"
+    ) -> bool:
+        """Submit a raw ``config.yml`` fragment to Frigate.
+
+        Writes the top-level ``models:`` block (the Plus model-in-cache
+        contract) plus the ``detectors:`` snippet
+        (``POST /api/config/save``); ``save_option="restart"`` asks Frigate to
+        restart after saving. Returns True when Frigate accepted it.
+        """
+        response = self._push(
+            "POST",
+            "/api/config/save",
+            raw_body=raw_yaml,
+            content_type=content_type,
+            params={"save_option": save_option},
+        )
+        payload = self._json_or_text(response)
+        return bool(payload)
+
+    def restart(self) -> None:
+        """Restart Frigate so a saved model lane is loaded (``POST /api/restart``)."""
+        self._push("POST", "/api/restart")
+
+    def get_stats(self) -> dict:
+        payload = self._push("GET", "/api/stats")
+        stats = self._json_or_text(payload)
+        return stats if isinstance(stats, dict) else {}
+
+    @staticmethod
+    def _json_or_text(response: httpx.Response):
+        try:
+            return response.json()
+        except ValueError:
+            return response.text

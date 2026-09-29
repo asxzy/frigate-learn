@@ -38,6 +38,56 @@ class FrigateSettings:
 
 
 @dataclass
+class BackgroundSettings:
+    """Background-only crop mining (``collection.background``).
+
+    Tiles cut from clean full frames of the same cameras, in the same
+    detector-shaped geometry the region crop produces, are stored as samples
+    with ``source="background"`` and become train-only empty-label images in the
+    dataset build. They are the only negatives the pipeline can produce for
+    regions the detector *did not* fire on: an event-free background cannot be
+    reached through Frigate's event/review API.
+
+    ``dedup`` deliberately defaults to ``exact``. A fixed camera produces
+    near-identical tiles and the collector's perceptual-hash threshold (10
+    dHash bits) would collapse a whole camera's background into one sample.
+
+    Event frames alone cannot cover every camera: an event snapshot is by
+    definition a frame with an object in it, and a close-up camera whose
+    detections span the frame (a cat filling the view) has no empty region left
+    to cut. ``snapshot`` adds the second frame source — the camera's recording at
+    a quiet moment, which Frigate serves without any event attached — and is
+    sampled only while the camera's event log is empty, so a tile is only kept
+    from a frame with nothing traceable in it.
+    """
+
+    enabled: bool = False
+    cameras: list[str] = field(default_factory=list)
+    days: int = 3
+    # classes whose stored crop sizes determine the tile side ([] = every class
+    # stored for the camera)
+    classes: list[str] = field(default_factory=list)
+    side: int | None = None
+    stride_ratio: float = 0.25
+    max_per_frame: int = 4
+    max_per_camera: int = 200
+    # negatives stay at most this fraction of the emitted train images
+    ratio: float = 0.25
+    dedup: str = "exact"
+    verify_presence: bool = False
+    # sample recording snapshots of quiet cameras instead of event frames
+    snapshot: bool = False
+    snapshot_seconds: float = 120.0
+    snapshot_interval: float = 5.0
+    # a camera with an event inside this window is not quiet; its frames hold
+    # something trackable and every tile would be untrustworthy
+    quiet_seconds: float = 90.0
+    # the recording is written in segments, so "now" is not on disk yet; ask
+    # the server for a frame this far in the past
+    snapshot_lag: float = 10.0
+
+
+@dataclass
 class CollectionSettings:
     default_days: int = 7
     cameras: list[str] = field(default_factory=list)
@@ -53,14 +103,18 @@ class CollectionSettings:
     # frames from the same camera.
     dedup_enabled: bool = True
     phash_threshold: int = 10
-    # Collect server-side region crops (crop=1&height=<H> snapshots) instead of
-    # full frames. Default is FULL frames: the Frigate detector receives the
-    # whole camera frame (letterboxed to training.image_size) and golden eval
-    # uses full frames too, so crop-trained weights regress at evaluation.
-    # Enabling crops is an opt-in zoom for snapshot review, not train-domain
-    # parity.
-    region_crop: bool = False
+    # Training-domain invariant: the stored image must be exactly what the
+    # Frigate detector sends to its model at inference. The detector works on
+    # the server-side region crop of the event box (`crop=1&height=<H>`
+    # snapshots), so region_crop defaults to TRUE and training/golden eval
+    # consume that same detector input. Full-frame storage is a legacy opt-out
+    # (`region_crop: false` or `collect --no-region-crop`); crop-trained
+    # weights regress on full-frame evaluation and vice versa, so the two
+    # modes must never be mixed within one dataset.
+    region_crop: bool = True
     region_crop_height: int | None = None
+    # background-only crop mining (see BackgroundSettings)
+    background: BackgroundSettings = field(default_factory=BackgroundSettings)
 
 
 @dataclass
@@ -71,42 +125,40 @@ class SamplingSettings:
 
 
 @dataclass
-class VLMSettings:
-    enabled: bool = False
-    provider: str = "openai"     # openai (any OpenAI-compatible chat completions endpoint)
-    model: str = "gpt-4o-mini"
-    base_url: str | None = None  # e.g. http://<llm-gateway>:4001/v1
-    api_key: str | None = None
-    batch_size: int = 4
-    temperature: float = 0.0
-    timeout_seconds: float = 120.0
-    # abort the verify pass after this many consecutive transport (network/HTTP)
-    # failures, so a dead endpoint can't silently drop the whole sample pool
-    max_consecutive_errors: int = 3
-    # "{classes}" is interpolated with the configured class names.
-    system_prompt: str = (
-        "You are a precise object-detection annotator. Return ONLY a JSON object "
-        "of the form {\"objects\": [{\"label\": <class>, \"confidence\": 0..1, "
-        "\"bbox\": [x1, y1, x2, y2]} ...]} with normalized coordinates in [0, 1]. "
-        "Classes allowed: {classes}. Use an empty objects list if nothing is present."
-    )
-
-
-@dataclass
 class DatasetSettings:
     """Versioned dataset build behavior (used by `run` and the webapp)."""
 
-    # Include samples labeled only by Frigate (verified=0). VLM-verified
-    # annotations are always preferred; when the verify stage is disabled
-    # (vlm.enabled=false) this must be false or build outputs an empty set.
+    # Include samples labeled only by Frigate (verified=0). Verified
+    # annotations are always preferred; with verified_only=false the build
+    # consumes the Frigate detections (stored annotation rows or the
+    # recovered frigate_* metadata) as the training labels.
     verified_only: bool = True
+    # Only samples with an audit KEEP decision enter dataset versions. The
+    # SAM+VLM audit (not the base detector) is the label gate: the label
+    # comes from the audited decision and the box is SAM-refined. Un-audited
+    # and DROPPED samples are excluded. Set false to fall back to detector
+    # labels (verified_only semantics).
+    audited_only: bool = True
+    # With audited_only, DROP samples whose audit decision carries the
+    # confirmed no-object condition ("object_present" failing) are written
+    # to the train split as empty-label images (YOLO background samples) so
+    # confirmed false positives actively suppress hallucinated detections.
+    hard_negatives: bool = True
+    # Samples mined by `collection.background` (source="background") and
+    # Frigate events the operator marked as false positives
+    # (source="frigate_fp") are written as train-only empty-label images too.
+    # These rows carry no audit decision, so this branch is independent of
+    # audited_only. background_ratio caps them as a fraction of the emitted
+    # train images.
+    background_negatives: bool = True
+    background_ratio: float = 0.25
 
 
 @dataclass
 class TrainingSettings:
     image_size: int = 320
     epochs: int = 50
-    model: str = "yolov8n"
+    model: str = "yolov8s"
     batch: int = 16
     device: str | None = None
     freeze: int | None = None
@@ -115,12 +167,28 @@ class TrainingSettings:
     label_space: str = "coco80"
     lr0: float | None = None
     lrf: float | None = None
+    # Ultralytics hyperparameter overrides passed straight to train(). Only
+    # allowlisted keys are forwarded (see training.trainer._AUGMENT_KEYS);
+    # unknown keys are dropped with a warning. Note that copy_paste and
+    # erasing/auto_augment have no effect on detection datasets in
+    # ultralytics 8.4.x — use mixup/cutmix to break context correlations.
+    augment: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
 class EvaluationSettings:
     golden_dataset: str = "golden-v001"
     candidates: list[str] = field(default_factory=lambda: ["yolov8n", "yolov8s"])
+    # score-time confidence floor for the golden benchmark
+    confidence: float = 0.25
+    # background-only set scored for false positives, relative to data.root
+    # (null disables the background pass; e.g. "background" -> data/background)
+    background_set: str | None = None
+    # confidence floor of the background pass: deliberately far below the
+    # golden benchmark so low-confidence hallucinations stay visible
+    background_conf_floor: float = 0.05
+    # recall the recommended per-class min_confidence may cost on golden
+    background_recall_budget: float = 0.02
 
 
 @dataclass
@@ -133,6 +201,13 @@ class DeploymentSettings:
     # baseline false_positive_rate by more than this (absolute). Guards
     # against deploying models that boost recall/mAP by firing everywhere.
     max_fp_rate_delta: float = 0.05
+    # Absolute background-FP envelope, checked even without a baseline (the
+    # golden set cannot see background hallucinations, so this needs its own
+    # criterion). null = not enforced; a per-class map caps the number of
+    # detections a single class may fire across the whole background set
+    # (e.g. {cat: 0} = "never call background a cat").
+    max_background_fp_per_image: float | None = None
+    background_fp_by_class: dict[str, int] = field(default_factory=dict)
     baseline: str = "yolov8l"        # candidate name treated as the deployment baseline
 
 
@@ -200,6 +275,22 @@ class AuditGeometrySettings:
 
 
 @dataclass
+class AuditDeciderSettings:
+    """On-device decision-model verifier (decider-2b-vision) settings.
+
+    When ``enabled``, the local decider model becomes the blind reading
+    source instead of the oMLX VLM: same input (crop + Frigate box), same
+    strict verdict shape (a ``VlmResult``), same decision rule and caches —
+    only the reader changes. Disabled by default: nothing is imported or
+    loaded while disabled, so an audit run behaves exactly as before.
+    """
+
+    enabled: bool = False
+    model: str = "Mapika/decider-2b-vision"
+    max_side: int = 1024
+
+
+@dataclass
 class AuditSettings:
     """Dataset audit and pseudo-labeling pipeline configuration."""
 
@@ -208,8 +299,10 @@ class AuditSettings:
     input: str = "data"
     output: str = "audit"
     training: str = "training_audit"
+    labels: list[str] = field(default_factory=list)
     sam: AuditSamSettings = field(default_factory=AuditSamSettings)
     vlm: AuditVlmSettings = field(default_factory=AuditVlmSettings)
+    decider: AuditDeciderSettings = field(default_factory=AuditDeciderSettings)
     geometry: AuditGeometrySettings = field(default_factory=AuditGeometrySettings)
     hard_negatives_enabled: bool = False
     negative_sampling_enabled: bool = False
@@ -241,7 +334,6 @@ class AppConfig:
     frigate: FrigateSettings = field(default_factory=FrigateSettings)
     collection: CollectionSettings = field(default_factory=CollectionSettings)
     sampling: SamplingSettings = field(default_factory=SamplingSettings)
-    vlm: VLMSettings = field(default_factory=VLMSettings)
     dataset: DatasetSettings = field(default_factory=DatasetSettings)
     training: TrainingSettings = field(default_factory=TrainingSettings)
     evaluation: EvaluationSettings = field(default_factory=EvaluationSettings)
@@ -276,6 +368,17 @@ class AppConfig:
 
     def golden_dir(self) -> Path:
         return self.resolve(self.data.root, self.data.golden)
+
+    def background_dir(self) -> Path:
+        """Where mined background tiles keep their manifest (data/background)."""
+        return self.resolve(self.data.root, "background")
+
+    def background_set_dir(self) -> Path | None:
+        """Configured background-only eval set, or None when disabled."""
+        name = self.evaluation.background_set
+        if not name:
+            return None
+        return self.resolve(self.data.root, name)
 
     def migrations_dir(self) -> Path:
         return self.resolve(self.data.migrations)
@@ -391,6 +494,48 @@ def build_config(raw: dict[str, Any], base_dir: Path) -> AppConfig:
     cfg.collection.region_crop_height = _as_optional_int(
         _pop(col, "region_crop_height", None)
     )
+    bg = _section(col, "background")
+    cfg.collection.background.enabled = bool(
+        _pop(bg, "enabled", cfg.collection.background.enabled)
+    )
+    cfg.collection.background.cameras = _as_str_list(_pop(bg, "cameras", []))
+    cfg.collection.background.days = int(_pop(bg, "days", cfg.collection.background.days))
+    cfg.collection.background.classes = _as_str_list(_pop(bg, "classes", []))
+    cfg.collection.background.side = _as_optional_int(_pop(bg, "side", None))
+    cfg.collection.background.stride_ratio = float(
+        _pop(bg, "stride_ratio", cfg.collection.background.stride_ratio)
+    )
+    cfg.collection.background.max_per_frame = int(
+        _pop(bg, "max_per_frame", cfg.collection.background.max_per_frame)
+    )
+    cfg.collection.background.max_per_camera = int(
+        _pop(bg, "max_per_camera", cfg.collection.background.max_per_camera)
+    )
+    cfg.collection.background.ratio = float(_pop(bg, "ratio", cfg.collection.background.ratio))
+    cfg.collection.background.snapshot = bool(
+        _pop(bg, "snapshot", cfg.collection.background.snapshot)
+    )
+    cfg.collection.background.snapshot_seconds = float(
+        _pop(bg, "snapshot_seconds", cfg.collection.background.snapshot_seconds)
+    )
+    cfg.collection.background.snapshot_interval = float(
+        _pop(bg, "snapshot_interval", cfg.collection.background.snapshot_interval)
+    )
+    cfg.collection.background.quiet_seconds = float(
+        _pop(bg, "quiet_seconds", cfg.collection.background.quiet_seconds)
+    )
+    cfg.collection.background.snapshot_lag = float(
+        _pop(bg, "snapshot_lag", cfg.collection.background.snapshot_lag)
+    )
+    cfg.collection.background.dedup = str(_pop(bg, "dedup", cfg.collection.background.dedup))
+    if cfg.collection.background.dedup not in ("exact", "none"):
+        raise ValueError(
+            f"unknown collection.background.dedup {cfg.collection.background.dedup!r}; "
+            "expected 'exact' or 'none'"
+        )
+    cfg.collection.background.verify_presence = bool(
+        _pop(bg, "verify_presence", cfg.collection.background.verify_presence)
+    )
 
     au = _section(raw, "audit")
     cfg.audit.pipeline_version = int(_pop(au, "pipeline_version", cfg.audit.pipeline_version))
@@ -400,6 +545,7 @@ def build_config(raw: dict[str, Any], base_dir: Path) -> AppConfig:
     cfg.audit.input = str(_pop(au, "input", cfg.audit.input))
     cfg.audit.output = str(_pop(au, "output", cfg.audit.output))
     cfg.audit.training = str(_pop(au, "training", cfg.audit.training))
+    cfg.audit.labels = _as_str_list(_pop(au, "labels", cfg.audit.labels))
     cfg.audit.hard_negatives_enabled = bool(
         _pop(au, "hard_negatives_enabled", cfg.audit.hard_negatives_enabled)
     )
@@ -452,6 +598,14 @@ def build_config(raw: dict[str, Any], base_dir: Path) -> AppConfig:
     )
     cfg.audit.vlm.max_retries = int(_pop(au_vlm, "max_retries", cfg.audit.vlm.max_retries))
     cfg.audit.vlm.json_mode = bool(_pop(au_vlm, "json_mode", cfg.audit.vlm.json_mode))
+    au_dec = _section(au_models, "decider")
+    cfg.audit.decider.enabled = bool(
+        _pop(au_dec, "enabled", cfg.audit.decider.enabled)
+    )
+    cfg.audit.decider.model = str(_pop(au_dec, "model", cfg.audit.decider.model))
+    cfg.audit.decider.max_side = int(
+        _pop(au_dec, "max_side", cfg.audit.decider.max_side)
+    )
     au_geom = _section(au, "geometry")
     cfg.audit.geometry.min_mask_area = int(
         _pop(au_geom, "min_mask_area", cfg.audit.geometry.min_mask_area)
@@ -478,26 +632,16 @@ def build_config(raw: dict[str, Any], base_dir: Path) -> AppConfig:
         _pop(samp, "min_seconds_between_samples", cfg.sampling.min_seconds_between_samples)
     )
 
-    vlm = _section(raw, "vlm")
-    cfg.vlm.enabled = bool(_pop(vlm, "enabled", cfg.vlm.enabled))
-    cfg.vlm.provider = str(_pop(vlm, "provider", cfg.vlm.provider))
-    cfg.vlm.model = str(_pop(vlm, "model", cfg.vlm.model))
-    cfg.vlm.base_url = _pop(vlm, "base_url", None)
-    if cfg.vlm.base_url is not None:
-        cfg.vlm.base_url = str(cfg.vlm.base_url).rstrip("/")
-    cfg.vlm.api_key = _pop(vlm, "api_key", None)
-    cfg.vlm.batch_size = int(_pop(vlm, "batch_size", cfg.vlm.batch_size))
-    cfg.vlm.temperature = float(_pop(vlm, "temperature", cfg.vlm.temperature))
-    cfg.vlm.timeout_seconds = float(_pop(vlm, "timeout_seconds", cfg.vlm.timeout_seconds))
-    cfg.vlm.max_consecutive_errors = int(
-        _pop(vlm, "max_consecutive_errors", cfg.vlm.max_consecutive_errors)
-    )
-    cfg.vlm.system_prompt = str(
-        _pop(vlm, "system_prompt", cfg.vlm.system_prompt)
-    )
-
     ds = _section(raw, "dataset")
     cfg.dataset.verified_only = bool(_pop(ds, "verified_only", cfg.dataset.verified_only))
+    cfg.dataset.audited_only = bool(_pop(ds, "audited_only", cfg.dataset.audited_only))
+    cfg.dataset.hard_negatives = bool(_pop(ds, "hard_negatives", cfg.dataset.hard_negatives))
+    cfg.dataset.background_negatives = bool(
+        _pop(ds, "background_negatives", cfg.dataset.background_negatives)
+    )
+    cfg.dataset.background_ratio = float(
+        _pop(ds, "background_ratio", cfg.dataset.background_ratio)
+    )
 
     tr = _section(raw, "training")
     cfg.training.image_size = int(_pop(tr, "image_size", cfg.training.image_size))
@@ -511,6 +655,9 @@ def build_config(raw: dict[str, Any], base_dir: Path) -> AppConfig:
     cfg.training.label_space = str(_pop(tr, "label_space", cfg.training.label_space))
     cfg.training.lr0 = _as_optional_float(_pop(tr, "lr0", None))
     cfg.training.lrf = _as_optional_float(_pop(tr, "lrf", None))
+    cfg.training.augment = {
+        str(k): v for k, v in _section(tr, "augment").items()
+    }
 
     if cfg.training.label_space not in ("coco80", "subset"):
         raise ValueError(
@@ -534,6 +681,16 @@ def build_config(raw: dict[str, Any], base_dir: Path) -> AppConfig:
     cfg.evaluation.candidates = _as_str_list(
         _pop(ev, "candidates", cfg.evaluation.candidates)
     ) or list(cfg.evaluation.candidates)
+    cfg.evaluation.confidence = float(_pop(ev, "confidence", cfg.evaluation.confidence))
+    cfg.evaluation.background_set = _pop(ev, "background_set", None)
+    if cfg.evaluation.background_set is not None:
+        cfg.evaluation.background_set = str(cfg.evaluation.background_set)
+    cfg.evaluation.background_conf_floor = float(
+        _pop(ev, "background_conf_floor", cfg.evaluation.background_conf_floor)
+    )
+    cfg.evaluation.background_recall_budget = float(
+        _pop(ev, "background_recall_budget", cfg.evaluation.background_recall_budget)
+    )
 
     dep = _section(raw, "deployment")
     cfg.deployment.max_latency_ms = float(
@@ -551,6 +708,13 @@ def build_config(raw: dict[str, Any], base_dir: Path) -> AppConfig:
     cfg.deployment.max_fp_rate_delta = float(
         _pop(dep, "max_fp_rate_delta", cfg.deployment.max_fp_rate_delta)
     )
+    cfg.deployment.max_background_fp_per_image = _as_optional_float(
+        _pop(dep, "max_background_fp_per_image", None)
+    )
+    cfg.deployment.background_fp_by_class = {
+        str(k): int(v)
+        for k, v in _section(dep, "background_fp_by_class").items()
+    }
     cfg.deployment.baseline = str(_pop(dep, "baseline", cfg.deployment.baseline))
 
     hai = _section(raw, "hailo")

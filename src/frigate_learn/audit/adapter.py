@@ -285,7 +285,6 @@ class FrigateDatabaseAdapter(DatasetAdapter):
         *,
         assume_crop: bool = False,
         statuses: Sequence[str] = (),
-        quality: Sequence[str] = (),
         source: str = "frigate",
     ) -> None:
         from sqlalchemy import bindparam, create_engine, text
@@ -300,7 +299,6 @@ class FrigateDatabaseAdapter(DatasetAdapter):
         self.assume_crop = assume_crop
         self.source = source
         self.statuses = list(statuses)
-        self.quality = list(quality)
         self.skip_reasons: dict[str, int] = {}
         self._ontology: list[str] | None = None
         self._has_annotations: bool | None = None
@@ -326,7 +324,7 @@ class FrigateDatabaseAdapter(DatasetAdapter):
     def ontology(self) -> list[str]:
         if self._ontology is not None:
             return list(self._ontology)
-        if self._annotations_table_exists():
+        if not self.assume_crop and self._annotations_table_exists():
             query = (
                 "SELECT label FROM annotations "
                 "WHERE source = :source AND label IS NOT NULL "
@@ -347,7 +345,9 @@ class FrigateDatabaseAdapter(DatasetAdapter):
         return list(self._ontology)
 
     def iter_objects(self) -> Iterator[FrigateObject]:
-        if self._annotations_table_exists():
+        if self.assume_crop:
+            yield from self._iter_sample_objects()
+        elif self._annotations_table_exists():
             yield from self._iter_annotation_objects()
         else:
             yield from self._iter_sample_objects()
@@ -424,9 +424,6 @@ class FrigateDatabaseAdapter(DatasetAdapter):
         if self.statuses:
             where.append("s.status IN :statuses")
             params["statuses"] = self.statuses
-        if self.quality:
-            where.append("s.quality IN :quality")
-            params["quality"] = self.quality
         sql = (
             "SELECT a.id, a.sample_id, s.image_path, a.label, "
             "a.x1, a.y1, a.x2, a.y2, s.camera, s.timestamp, "
@@ -437,8 +434,6 @@ class FrigateDatabaseAdapter(DatasetAdapter):
         statement = self._text(sql)
         if self.statuses:
             statement = statement.bindparams(self._bindparam("statuses", expanding=True))
-        if self.quality:
-            statement = statement.bindparams(self._bindparam("quality", expanding=True))
         with self._engine.connect() as conn:
             rows = conn.execute(statement, params).fetchall()
             for row in rows:
@@ -483,9 +478,6 @@ class FrigateDatabaseAdapter(DatasetAdapter):
         if self.statuses:
             where.append("status IN :statuses")
             params["statuses"] = self.statuses
-        if self.quality:
-            where.append("quality IN :quality")
-            params["quality"] = self.quality
         sql = (
             "SELECT id, image_path, frigate_label, frigate_x1, frigate_y1, "
             "frigate_x2, frigate_y2, camera, timestamp, event_id, "

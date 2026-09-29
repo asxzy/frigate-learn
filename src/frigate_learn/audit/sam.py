@@ -24,9 +24,11 @@ from the Frigate label — the decision engine treats that as a disagreement.
 Deterministic candidate-selection strategy (documented)
 =======================================================
 
-1. Prompt order: ``[frigate_class, *others]`` where others follow the
-   configured Frigate class order (config ``audit.models.sam.candidate_classes``,
-   default: the full configured class list).
+1. Prompt order: ``[frigate_class, *others]`` where others follow
+   ``candidate_classes`` (config ``audit.models.sam.candidate_classes``;
+   when empty, only the Frigate class itself is prompted — SAM then acts as
+   the agreement auditor "does an object of the reported class exist in the
+   box?" rather than a label proposer).
 2. For every candidate, run SAM 3.1 grounding with the same positive box
    prompt (the crop-local Frigate bbox in normalized cxcywh).
 3. Per candidate: keep detections with score >= confidence_threshold and a
@@ -109,8 +111,9 @@ class MlxSam3Teacher:
     * ``resolution`` — ViT input size in pixels (multiple of 14; smaller =
       faster at the cost of detail).
     * ``confidence_threshold`` — per-detection score floor.
-    * ``candidate_classes`` — the SAM hypothesis candidate set; empty means
-      "use the full Frigate vocabulary" (passed by the pipeline).
+    * ``candidate_classes`` — extra SAM hypothesis candidates beyond the
+      Frigate class; empty means SAM only ground-truths the Frigate label
+      (the default agreement-auditor behavior).
     """
 
     model_key: str = ""
@@ -154,26 +157,33 @@ class MlxSam3Teacher:
         }
         if self.load_from_hf:
             kwargs["hf_repo"] = self.hf_repo
-        model = build_sam3_image_model(**kwargs)
-        if self.quantize_bits:
-            import mlx.nn as nn
+        try:
+            model = build_sam3_image_model(**kwargs)
+            if self.quantize_bits:
+                import mlx.nn as nn
 
-            nn.quantize(
+                nn.quantize(
+                    model,
+                    bits=self.quantize_bits,
+                    group_size=64,
+                    class_predicate=lambda name, mod: (
+                        isinstance(mod, nn.Linear)
+                        and mod.weight.shape[-1] % 64 == 0
+                        and mod.weight.shape[0] % 64 == 0
+                    ),
+                )
+            processor = Sam3Processor(
                 model,
-                bits=self.quantize_bits,
-                group_size=64,
-                class_predicate=lambda name, mod: (
-                    isinstance(mod, nn.Linear)
-                    and mod.weight.shape[-1] % 64 == 0
-                    and mod.weight.shape[0] % 64 == 0
-                ),
+                resolution=self.resolution,
+                device=self.device,
+                confidence_threshold=self.confidence_threshold,
             )
-        processor = Sam3Processor(
-            model,
-            resolution=self.resolution,
-            device=self.device,
-            confidence_threshold=self.confidence_threshold,
-        )
+        except SamTeacherError:
+            raise
+        except Exception as exc:
+            raise SamTeacherError(
+                f"sam3_mlx backend unavailable: {exc}", kind="import",
+            ) from exc
         self._model = model
         self._processor = processor
 
@@ -209,7 +219,9 @@ class MlxSam3Teacher:
         except SamTeacherError:
             raise
         except Exception as exc:
-            raise SamTeacherError(f"SAM 3.1 failed: {exc}") from exc
+            raise SamTeacherError(
+                f"SAM 3.1 failed: {exc}", kind="import",
+            ) from exc
 
         if selected is None:
             raise SamTeacherError(

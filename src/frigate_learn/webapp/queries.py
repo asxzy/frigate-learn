@@ -24,11 +24,12 @@ from ..audit.overrides import (
 from ..dataset.yolo import read_yolo_label
 from ..evaluation.benchmark import pareto_frontier, results_from_json
 from ..evaluation.golden import GoldenDataset
-from ..inspect.triage import QUALITY_VALUES
 from ..models import Annotation, Deployment, Job, Sample
 from ..run import PIPELINE, next_build_version
 
 BENCHMARK_FILE = "benchmark-results.json"
+BASELINE_FILE = "benchmark-baseline.json"
+BACKGROUND_FILE = "background-results.json"
 TRAINING_DIR = "training"
 MAP50_KEY = "metrics/mAP50(B)"
 MAX_LIMIT = 200
@@ -40,8 +41,14 @@ AUDIT_IMAGE_FILES = {
 
 
 def overview(config, db) -> dict:
-    counts = quality_counts(db)
     with db.session() as session:
+        total = session.query(func.count(Sample.id)).scalar() or 0
+        verified = (
+            session.query(func.count(Sample.id))
+            .filter(Sample.verified == 1)
+            .scalar()
+            or 0
+        )
         cameras = [
             row[0]
             for row in session.query(Sample.camera)
@@ -59,13 +66,11 @@ def overview(config, db) -> dict:
         "steps": list(PIPELINE),
         "auto_enable": list(config.automation.enable),
         "samples": {
-            "total": counts["total"],
-            "verified": counts["verified"],
-            "unverified": counts["unverified"],
-            **{f"quality_{q}": counts["by_quality"][q] for q in sorted(QUALITY_VALUES)},
+            "total": total,
+            "verified": verified,
+            "unverified": total - verified,
         },
         "cameras": cameras,
-        "vlm_enabled": bool(config.vlm.enabled),
         "disk_free_bytes": shutil.disk_usage(config.base_dir)[2],
         "next_build_version": next_build_version(config),
         "collection": {
@@ -79,11 +84,17 @@ def overview(config, db) -> dict:
 
 def benchmark(config) -> dict:
     path = config.resolve(config.data.root, BENCHMARK_FILE)
+    baseline_path = config.resolve(config.data.root, BASELINE_FILE)
     results = []
     updated_at = None
     if path.is_file():
         results = results_from_json(path)
         updated_at = datetime.fromtimestamp(path.stat().st_mtime).isoformat()
+    baseline_results = []
+    baseline_updated_at = None
+    if baseline_path.is_file():
+        baseline_results = results_from_json(baseline_path)
+        baseline_updated_at = datetime.fromtimestamp(baseline_path.stat().st_mtime).isoformat()
     return {
         "golden": config.evaluation.golden_dataset,
         "baseline": config.deployment.baseline,
@@ -91,6 +102,8 @@ def benchmark(config) -> dict:
         "results": [r.to_dict() for r in results],
         "pareto": [p.name for p in pareto_frontier(results)],
         "results_updated_at": updated_at,
+        "baseline_results": [r.to_dict() for r in baseline_results],
+        "baseline_updated_at": baseline_updated_at,
     }
 
 
@@ -118,56 +131,6 @@ def deployments(db) -> dict:
             }
             for d in rows
         ]
-    }
-
-
-def quality_counts(db) -> dict:
-    with db.session() as session:
-        total = session.query(func.count(Sample.id)).scalar() or 0
-        verified = (
-            session.query(func.count(Sample.id))
-            .filter(Sample.verified == 1)
-            .scalar()
-            or 0
-        )
-        by_quality = {q: 0 for q in sorted(QUALITY_VALUES)}
-        for quality, count in (
-            session.query(Sample.quality, func.count(Sample.id))
-            .filter(Sample.quality.in_(QUALITY_VALUES))
-            .group_by(Sample.quality)
-            .all()
-        ):
-            by_quality[quality] = count
-        per_class = {
-            label: count
-            for label, count in (
-                session.query(Annotation.label, func.count(Annotation.id))
-                .filter(Annotation.verified == 1)
-                .group_by(Annotation.label)
-                .order_by(Annotation.label)
-                .all()
-            )
-        }
-        one_class_boxes = (
-            session.query(func.count(func.distinct(Annotation.sample_id)))
-            .filter(Annotation.verified == 1)
-            .scalar()
-            or 0
-        )
-        problematic = (
-            session.query(func.count(Sample.id))
-            .filter(Sample.quality.in_(("bad", "duplicate")))
-            .scalar()
-            or 0
-        )
-    return {
-        "total": total,
-        "verified": verified,
-        "unverified": total - verified,
-        "by_quality": by_quality,
-        "per_class": per_class,
-        "one_class_boxes": one_class_boxes,
-        "problematic": problematic,
     }
 
 
@@ -245,10 +208,10 @@ def samples(
     db,
     *,
     status=None,
-    quality=None,
     camera=None,
     label=None,
     verified=None,
+    source=None,
     limit=50,
     offset=0,
 ) -> dict:
@@ -258,8 +221,6 @@ def samples(
         query = session.query(Sample)
         if status is not None:
             query = query.filter(Sample.status == status)
-        if quality is not None:
-            query = query.filter(Sample.quality == quality)
         if camera is not None:
             query = query.filter(Sample.camera == camera)
         if label is not None:
@@ -270,6 +231,8 @@ def samples(
             query = query.filter(Sample.id.in_(with_label))
         if verified is not None:
             query = query.filter(Sample.verified == int(verified))
+        if source is not None:
+            query = query.filter(Sample.source == source)
         total = query.count()
         rows = (
             query.order_by(Sample.timestamp.desc(), Sample.id)
@@ -280,6 +243,62 @@ def samples(
         annotation_counts = _annotation_counts(session, [r.id for r in rows])
         items = [_sample_item(r, annotation_counts.get(r.id, 0) > 0) for r in rows]
     return {"total": total, "limit": limit, "offset": offset, "samples": items}
+
+
+def sample_sources(db) -> dict:
+    with db.session() as session:
+        rows = (
+            session.query(Sample.source, Sample.id)
+            .order_by(Sample.source)
+            .all()
+        )
+    counts: dict[str, int] = {}
+    for source, _ in rows:
+        counts[source or ""] = counts.get(source or "", 0) + 1
+    return {"sources": [{"source": k, "count": v} for k, v in sorted(counts.items())]}
+
+
+def background(config) -> dict:
+    from ..evaluation.background import BackgroundSet, results_from_json
+
+    root = config.background_set_dir()
+    configured = root is not None
+    if root is None:
+        root = config.background_dir()
+    set_info: dict = {
+        "root": str(root) if root else None,
+        "configured": configured,
+        "images": 0,
+        "cameras": [],
+        "exists": bool(root and root.is_dir()),
+    }
+    if root is not None and root.is_dir():
+        try:
+            bg_set = BackgroundSet.load(root)
+        except (OSError, ValueError):
+            bg_set = None
+        if bg_set is not None:
+            set_info["images"] = len(bg_set)
+            set_info["cameras"] = sorted(bg_set.cameras())
+            set_info["version"] = bg_set.version
+    path = config.resolve(config.data.root, BACKGROUND_FILE)
+    results = []
+    updated_at = None
+    if path.is_file():
+        try:
+            results = results_from_json(path)
+        except (OSError, ValueError):
+            results = []
+        updated_at = datetime.fromtimestamp(path.stat().st_mtime).isoformat()
+    return {
+        "set": set_info,
+        "results": [r.to_dict() for r in results],
+        "results_updated_at": updated_at,
+        "limits": {
+            "max_background_fp_per_image": config.deployment.max_background_fp_per_image,
+            "background_fp_by_class": dict(config.deployment.background_fp_by_class),
+        },
+    }
 
 
 def sample_detail(db, sample_id) -> dict | None:
@@ -342,6 +361,7 @@ def _dataset_version(entry: Path) -> dict:
         "images_written": summary.get("images_written"),
         "total": summary.get("total"),
         "verified": summary.get("verified"),
+        "hard_negatives": summary.get("hard_negatives"),
         "skipped_class": summary.get("skipped_class"),
         "split_counts": summary.get("split_counts"),
         "classes": list(payload.get("classes") or []),
@@ -469,8 +489,8 @@ def _sample_item(sample, has_annotations: bool) -> dict:
         "timestamp": sample.timestamp,
         "label": sample.frigate_label,
         "score": sample.frigate_score,
-        "quality": sample.quality,
         "status": sample.status,
+        "source": sample.source,
         "verified": sample.verified,
         "has_image": has_image,
         "has_annotations": has_annotations,
@@ -577,13 +597,13 @@ def audit_sample(config, sample_id: str) -> dict | None:
     sam_block = provenance.get("sam") or {}
     vlm_block = provenance.get("vlm") or {}
     has_sam = bool(sam_block.get("class_name"))
-    vlm_error = (
-        vlm_block.get("error")
-        if isinstance(vlm_block, dict) and vlm_block.get("error") not in (None, "sam")
-        else None
-    )
+    vlm_error = None
+    if isinstance(vlm_block, dict):
+        err = vlm_block.get("error") or vlm_block.get("presence_error")
+        if err not in (None, "sam"):
+            vlm_error = err
     has_vlm = isinstance(vlm_block, dict) and (
-        "bbox_covers_object" in vlm_block or "class_label" in vlm_block
+        "agree" in vlm_block or "presence" in vlm_block or "presence_error" in vlm_block
     )
     artifacts = {"reconciliation": None, "vlm": None, "mask": None}
     if (sample_dir / "reconciliation.png").is_file():
@@ -715,6 +735,7 @@ def remove_audit_override(config, sample_id: str) -> bool:
 def _audit_aggregate(entries: list[dict], config) -> dict:
     accepted = 0
     dropped = 0
+    hard_negatives = 0
     pending = 0
     agreements = 0
     disagreements = 0
@@ -755,12 +776,16 @@ def _audit_aggregate(entries: list[dict], config) -> dict:
         else:
             dropped += 1
             disagreements += 1
+            if "object_present" in (entry.get("failing_conditions") or []):
+                hard_negatives += 1
             if entry["sam"].get("class_name"):
                 sam_ok += 1
             if reason in ("vlm_failure", "vlm_malformed"):
                 vlm_fail += 1
                 cs["vlm_fail"] += 1
             elif reason and "vlm" in reason:
+                vlm_calls += 1
+            elif reason in ("verified_false_positive", "verification_failed"):
                 vlm_calls += 1
             if reason == "sam_failure":
                 sam_fail += 1
@@ -784,9 +809,7 @@ def _audit_aggregate(entries: list[dict], config) -> dict:
         "accepted": accepted,
         "dropped": dropped,
         "pending": pending,
-        "hard_negatives_written": _export_count(
-            config, "hard_negative", "images"
-        ),
+        "hard_negatives_written": hard_negatives,
         "positives_written": _export_count(config, "positive", "images"),
         "acceptance_rate": round(accepted / total, 4) if total else 0.0,
         "by_class": by_class,
@@ -827,7 +850,6 @@ __all__ = [
     "datasets",
     "deployments",
     "overview",
-    "quality_counts",
     "remove_audit_override",
     "sample_detail",
     "samples",

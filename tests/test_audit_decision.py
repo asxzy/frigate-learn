@@ -1,10 +1,11 @@
-"""Decision engine tests: the single conservative acceptance rule.
+"""Decision engine tests: the two-stage auditor agreement rule.
 
-KEEP only when SAM valid AND the VLM's independent judgement passes (box
-covers the object, object present) AND the SAM and VLM class readings agree
-(canonicalized against the vocabulary) plus optional geometry gates.
-Everything else must DROP; transport failures are PENDING. No auto-relabeling,
-no UNCERTAIN bucket.
+KEEP only when SAM agrees AND the stage-1 reader agrees (label_agrees +
+box_covers_object) AND the optional geometry gates pass. When the
+stage-1 auditors do not all agree, stage 2 (presence) resolves: confirmed
+no-object + SAM not agreeing => hard negative (verified_false_positive);
+anything else => DROP; stage-2/reader transport failures => PENDING. No
+auto-relabeling, no UNCERTAIN bucket.
 """
 
 from __future__ import annotations
@@ -14,7 +15,8 @@ import numpy as np
 from frigate_learn.audit.decision import (
     REASON_SAM_FAILURE,
     REASON_SAM_GEOMETRY,
-    REASON_VLM_CONDITIONS,
+    REASON_VERIFICATION_FAILED,
+    REASON_VERIFIED_FALSE_POSITIVE,
     REASON_VLM_FAILURE,
     REASON_VLM_MALFORMED,
     GeometryThresholds,
@@ -23,7 +25,13 @@ from frigate_learn.audit.decision import (
     is_valid_training_sample,
 )
 from frigate_learn.audit.geometry import compute_geometry
-from frigate_learn.audit.types import BoundingBox, Mask, SamResult, VlmResult
+from frigate_learn.audit.types import (
+    BoundingBox,
+    Mask,
+    PresenceVerdict,
+    SamResult,
+    VlmResult,
+)
 
 
 def _mask(shape=(100, 100), block=(20, 20, 80, 80)) -> Mask:
@@ -46,12 +54,18 @@ def _sam_result(**kw) -> SamResult:
 
 def _vlm(**kw) -> VlmResult:
     defaults = {
-        "bbox_covers_object": True,
-        "class_label": "person",
+        "label_agrees": True,
+        "box_covers_object": True,
         "raw": {},
     }
     defaults.update(kw)
     return VlmResult(**defaults)
+
+
+def _presence(**kw) -> PresenceVerdict:
+    defaults = {"object_present": True, "raw": {}}
+    defaults.update(kw)
+    return PresenceVerdict(**defaults)
 
 
 def _geometry():
@@ -62,101 +76,161 @@ def _geometry():
     )
 
 
-def test_agree_keeps():
+def _call(sam=None, vlm=None, presence=None, label="person", **kw):
+    return decide_sample(
+        sam if sam is not None else _sam_result(),
+        vlm,
+        presence,
+        _geometry() if sam is not None else None,
+        label,
+        **kw,
+    )
+
+
+def test_all_agree_keeps():
     sam = _sam_result()
     vlm = _vlm()
-    decision = decide_sample(sam, vlm, _geometry(), "person")
+    decision = decide_sample(sam, vlm, None, _geometry(), "person")
     assert decision.status == "KEEP"
     assert decision.training_label == "person"
     assert decision.frigate_label == "person"
     assert decision.bbox_source == "sam"
     assert decision.mask_source == "sam"
     assert is_valid_training_sample(sam, vlm, "person") is True
+    assert is_valid_training_sample(sam, vlm, "person",
+                                    geometry=_geometry(), gates=GeometryThresholds()) is True
 
 
-def test_sam_failure_drops():
-    decision = decide_sample(None, None, None, "person")
+def test_all_agree_is_final_without_stage2():
+    decision = decide_sample(_sam_result(), _vlm(), None, _geometry(), "person")
+    assert decision.status == "KEEP"
+    assert decision.failing_conditions == []
+
+
+def test_sam_failure_without_stage2_drops():
+    decision = decide_sample(None, None, None, None, "person")
     assert decision.status == "DROP"
     assert decision.reason == REASON_SAM_FAILURE
     assert is_valid_training_sample(None, _vlm(), "person") is False
     bad_sam = _sam_result(mask=Mask(np.zeros((10, 10), dtype=bool)))
-    assert decide_sample(bad_sam, _vlm(), None, "person").status == "DROP"
+    assert decide_sample(bad_sam, None, None, None, "person").status == "DROP"
 
 
-def test_class_disagreement_drops():
-    sam = _sam_result(class_name="person")
-    vlm = _vlm(class_label="car")
-    decision = decide_sample(sam, vlm, _geometry(), "person")
-    assert decision.status == "DROP"
-    assert decision.reason == REASON_VLM_CONDITIONS
-    assert "class_mismatch" in decision.failing_conditions
-    assert is_valid_training_sample(sam, vlm, "person") is False
-
-
-def test_synonym_labels_agree_via_ontology():
-    ontology = ["person", "car"]
-    vlm = _vlm(class_label="human")
-    sam = _sam_result(class_name="person")
-    assert canonical_label("human", ontology) == "person"
-    assert decide_sample(
-        sam, vlm, _geometry(), "person", ontology=ontology
-    ).status == "KEEP"
-
-
-def test_out_of_vocabulary_label_drops():
-    ontology = ["person", "car"]
-    vlm = _vlm(class_label="unidentified flying object")
+def test_sam_failure_stage2_no_object_is_hard_negative():
     decision = decide_sample(
-        _sam_result(), vlm, _geometry(), "person", ontology=ontology
+        None, None, _presence(object_present=False), None, "person"
     )
     assert decision.status == "DROP"
-    assert "class_mismatch" in decision.failing_conditions
-
-
-def test_object_absent_drops():
-    vlm = _vlm(class_label="")
-    decision = decide_sample(_sam_result(), vlm, _geometry(), "person")
-    assert decision.status == "DROP"
+    assert decision.reason == REASON_VERIFIED_FALSE_POSITIVE
     assert "object_present" in decision.failing_conditions
 
 
-def test_bbox_not_covering_drops():
-    vlm = _vlm(bbox_covers_object=False)
-    decision = decide_sample(_sam_result(), vlm, _geometry(), "person")
+def test_sam_failure_stage2_object_present_drops():
+    decision = decide_sample(None, None, _presence(), None, "person")
     assert decision.status == "DROP"
-    assert "bbox_covers" in decision.failing_conditions
-    assert is_valid_training_sample(_sam_result(), vlm, "person") is False
+    assert decision.reason == REASON_VERIFICATION_FAILED
+    assert "object_present" not in decision.failing_conditions
 
 
-def test_vlm_absent_drops():
-    decision = decide_sample(_sam_result(), None, _geometry(), "person")
-    assert decision.status == "DROP"
-    assert decision.reason == REASON_VLM_FAILURE
-    assert is_valid_training_sample(_sam_result(), None, "person") is False
-
-
-def test_vlm_transport_pending():
+def test_sam_failure_stage2_transport_pending():
     decision = decide_sample(
-        _sam_result(), None, _geometry(), "person", vlm_error="transport"
+        None, None, None, None, "person", presence_error="transport"
     )
+    assert decision.status == "PENDING"
+    assert decision.reason == REASON_VLM_FAILURE
+
+
+def test_sam_failure_stage2_malformed_drops():
+    decision = decide_sample(
+        None, None, None, None, "person", presence_error="malformed"
+    )
+    assert decision.status == "DROP"
+    assert decision.reason == REASON_VLM_MALFORMED
+
+
+def test_vlm_stage1_transport_pending():
+    decision = _call(vlm=None, vlm_error="transport")
     assert decision.status == "PENDING"
     assert decision.reason == REASON_VLM_FAILURE
     assert is_valid_training_sample(_sam_result(), None, "person") is False
 
 
-def test_vlm_malformed_is_drop_not_pending():
-    decision = decide_sample(
-        _sam_result(), None, _geometry(), "person", vlm_error="malformed"
-    )
+def test_vlm_stage1_malformed_drops():
+    decision = _call(vlm=None, vlm_error="malformed")
     assert decision.status == "DROP"
     assert decision.reason == REASON_VLM_MALFORMED
+
+
+def test_vlm_label_disagree_stage2_no_object_is_hard_negative():
+    """VLM disagrees with the label AND SAM disagreed too; stage 2 finds
+    nothing => confirmed false positive (hard negative)."""
+    sam = _sam_result(class_name="cat")
+    vlm = _vlm(label_agrees=False)
+    decision = decide_sample(
+        sam, vlm, _presence(object_present=False), _geometry(), "person"
+    )
+    assert decision.status == "DROP"
+    assert decision.reason == REASON_VERIFIED_FALSE_POSITIVE
+    assert "object_present" in decision.failing_conditions
+
+
+def test_vlm_label_disagree_stage2_object_present_drops():
+    vlm = _vlm(label_agrees=False)
+    decision = decide_sample(
+        _sam_result(), vlm, _presence(), _geometry(), "person"
+    )
+    assert decision.status == "DROP"
+    assert decision.reason == REASON_VERIFICATION_FAILED
+    assert "presence_confirmed" in decision.failing_conditions
+
+
+def test_bbox_not_covering_drops_via_stage2():
+    vlm = _vlm(box_covers_object=False)
+    decision = decide_sample(_sam_result(), vlm, _presence(), _geometry(), "person")
+    assert decision.status == "DROP"
+    assert decision.reason == REASON_VERIFICATION_FAILED
+    assert is_valid_training_sample(_sam_result(), vlm, "person") is False
+
+
+def test_contradictory_sam_agree_stage2_no_object_is_not_hard_negative():
+    """SAM grounded the label but stage 2 says no object: contradictory
+    evidence => DROP verification_failed, never a hard negative."""
+    sam = _sam_result()
+    vlm = _vlm(label_agrees=False)
+    decision = decide_sample(
+        sam, vlm, _presence(object_present=False), _geometry(), "person"
+    )
+    assert decision.status == "DROP"
+    assert decision.reason == REASON_VERIFICATION_FAILED
+    assert "ambiguous_presence" in decision.failing_conditions
+    assert "object_present" not in decision.failing_conditions
+
+
+def test_sam_class_mismatch_triggers_stage2():
+    sam = _sam_result(class_name="cat")
+    decision = decide_sample(sam, _vlm(), _presence(), _geometry(), "person")
+    assert decision.status == "DROP"
+    assert decision.reason == REASON_VERIFICATION_FAILED
+
+
+def test_synonym_sam_label_agrees():
+    sam = _sam_result(class_name="pedestrian")
+    decision = decide_sample(sam, _vlm(), None, _geometry(), "person")
+    assert decision.status == "KEEP"
+    assert canonical_label("human", ["person"]) == "person"
+
+
+def test_stage2_missing_in_disagreement_is_drop_not_keep():
+    decision = _call(vlm=_vlm(label_agrees=False), presence=None)
+    assert decision.status == "DROP"
+    assert decision.reason == REASON_VLM_FAILURE
 
 
 def test_geometry_gate_drops():
     sam = _sam_result()
     vlm = _vlm()
     gates = GeometryThresholds(min_mask_area=999999)
-    decision = decide_sample(sam, vlm, _geometry(), "person", gates=gates)
+    decision = decide_sample(sam, vlm, None, _geometry(), "person", gates=gates)
     assert decision.status == "DROP"
     assert decision.reason == REASON_SAM_GEOMETRY
     assert "geometry:mask_area" in decision.failing_conditions
@@ -168,25 +242,21 @@ def test_default_gates_do_not_reject():
     sam = _sam_result()
     gates = GeometryThresholds()
     assert gates.violations(_geometry()) == []
-    assert decide_sample(sam, _vlm(), _geometry(), "person", gates=gates).status == "KEEP"
+    assert decide_sample(sam, _vlm(), None, _geometry(), "person", gates=gates).status == "KEEP"
 
 
-def test_failing_conditions_records_all():
-    vlm = _vlm(class_label="", bbox_covers_object=False)
-    decision = decide_sample(_sam_result(), vlm, _geometry(), "person")
-    assert "object_present" in decision.failing_conditions
-    assert "bbox_covers" in decision.failing_conditions
-
-
-def test_ontology_never_changes_label():
+def test_keep_training_label_never_changes():
     for label in ["person", "cat", "dog"]:
-        decision = decide_sample(_sam_result(), _vlm(), _geometry(), label)
+        decision = decide_sample(
+            _sam_result(class_name=label), _vlm(), None, _geometry(), label
+        )
+        assert decision.status == "KEEP"
         assert decision.training_label == label
         assert decision.frigate_label == label
 
 
 def test_decision_as_dict_serializable():
-    decision = decide_sample(_sam_result(), _vlm(), _geometry(), "person")
+    decision = _call(vlm=_vlm())
     d = decision.as_dict()
     assert d["status"] == "KEEP"
     assert d["training_label"] == "person"

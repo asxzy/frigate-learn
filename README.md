@@ -3,11 +3,12 @@
 Active-learning / auto-training pipeline for a Frigate NVR deployment.
 
 The system collects real camera data from Frigate (0.18.x) over its HTTP API,
-builds a reproducible, deduplicated dataset from that data, uses a vision
-language model (VLM) to verify / correct Frigate detections, trains smaller
-detector models intended for Hailo-8 deployment, and only deploys a new model
-when it meets configurable accuracy / performance criteria — always measured
-against an **immutable golden dataset**.
+builds a reproducible, deduplicated dataset from that data, uses a
+SAM + blind-VLM reconciliation audit to confirm / correct the detector labels
+(see `docs/audit-pipeline.md`), trains smaller detector models intended for
+Hailo-8 deployment, and only deploys a new model when it meets configurable
+accuracy / performance criteria — always measured against an **immutable
+golden dataset**.
 
 The current production detector (`YOLOv8l`) is used only as an expensive teacher
 on difficult cases. The point is the accuracy/speed tradeoff: get most of the
@@ -32,13 +33,13 @@ The whole pipeline is implemented; `run` chains the stages end to end.
 |---|---|---|
 | P0 | Golden dataset representation + metric interfaces + scaffolding | ✅ implemented |
 | P1 | Frigate 0.18 HTTP collector (reviews → events → clean snapshots → SQLite), CLI | ✅ implemented |
-| P2 | Dataset inspector + quality triage (useful/bad/duplicate/ignore) | ✅ implemented |
+| P2 | Dataset inspector (HTML report per camera/day) | ✅ implemented |
 | P3 | Perceptual hashing + temporal sampling + dedup | ✅ implemented |
-| P4 | VLM-assisted verification (strict JSON schema) | ✅ implemented |
+| P4 | VLM-assisted verification (strict JSON schema) | removed — labels come from the stored Frigate detections, curated by the audit reconciliation pipeline |
 | P5 | Versioned YOLO dataset builder (+ deterministic splits, manifest) | ✅ implemented |
 | P6 | Candidate benchmark against the golden dataset | ✅ implemented (needs `ml` extra) |
 | P7 | Candidate training (YOLO fine-tunes) | ✅ implemented (needs `ml` extra) |
-| P8 | VLM teacher (forced re-verify replaces prior VLM annotations) | ✅ implemented |
+| P8 | VLM teacher (forced re-verify replaces prior VLM annotations) | removed — the audit SAM + blind-VLM reconciliation plays the independent-label role |
 | P9 | Missed-object discovery (motion windows without collected evidence) | ✅ implemented |
 | P10 | External data import (COCO annotations + images) | ✅ implemented |
 | P11 | Deployment gate (candidate vs. baseline deltas, deployment ledger) | ✅ implemented |
@@ -75,19 +76,13 @@ cp config.example.yaml config.yaml
 .venv/bin/frigate-learn status
 .venv/bin/frigate-learn db stats
 
-# inspect + triage collected samples (HTML report per camera/day)
-.venv/bin/frigate-learn inspect --out previews/report
-.venv/bin/frigate-learn triage set s00f… --quality useful
-.venv/bin/frigate-learn triage batch --quality bad --camera front --limit 50
+# inspect collected samples (HTML report per camera/day)
+.venv/bin/frigate-learn inspect --html previews/report
 
-# VLM verification (requires a reachable openai-compatible endpoint: config vlm.*)
-# writes verified=1 annotations. Field-tested against a local gateway serving
-# Qwen3.8-27B: with the strict system prompt the model emits schema-valid JSON,
-# but it is slow (~20–180 s/image) and occasionally drifts to pixel bboxes.
-# VLM failures are DROPPED (sample quality -> bad): they are excluded from
-# builds and never re-submitted (rescue later with `triage set`). Every verify
-# run therefore terminates with samples either verified or dropped.
-.venv/bin/frigate-learn verify
+# dataset build: the SAM+VLM audit is the label gate — versions contain only
+# samples with a KEEP audit decision (audited label + SAM-refined box).
+# --include-unaudited reverts to the raw Frigate detections stored at collection.
+.venv/bin/frigate-learn dataset build v003
 
 # missed-object discovery: motion buckets with no collected sample
 .venv/bin/frigate-learn discover --days 1
@@ -95,8 +90,7 @@ cp config.example.yaml config.yaml
 # import external training data (COCO JSON + images → external samples)
 .venv/bin/frigate-learn import-coco data/external/coco.json data/external/images
 
-# build a frozen dataset version, then evaluate candidates / gate / deploy
-.venv/bin/frigate-learn dataset build v003
+# evaluate candidates / gate / deploy
 .venv/bin/frigate-learn benchmark          # needs the `ml` extra (ultralytics)
 .venv/bin/frigate-learn gate               # vs. deployment.baseline, writes ledger
 .venv/bin/frigate-learn train v003 --real  # needs the `ml` extra
@@ -122,8 +116,8 @@ dHash near-duplicate suppression).
 ## Webapp
 
 A local dashboard (`frigate-learn web`) is the pipeline's control panel: it
-reads the same SQLite DB and config the CLI uses, and lets you inspect state,
-launch pipeline stages, and triage samples from the browser — no shell needed.
+reads the same SQLite DB and config the CLI uses, and lets you inspect state
+and launch pipeline stages — no shell needed.
 
 ```bash
 # one-time extra (fastapi + uvicorn)
@@ -133,33 +127,30 @@ launch pipeline stages, and triage samples from the browser — no shell needed.
 .venv/bin/frigate-learn web --host 127.0.0.1 --port 8080
 ```
 
-The SPA has no build step (plain HTML/JS) and seven
+The SPA has no build step (plain HTML/JS) and six
 views:
 
-- **Overview** — headline counts (samples, cameras, disk free, VLM status),
-  quality verdict totals, next build version, recent `jobs`, and the
-  pipeline-stage strip.
+- **Overview** — headline counts (samples, cameras, disk free), next build
+  version, recent `jobs`, and the pipeline-stage strip.
 - **Benchmark** — candidate-vs-baseline metrics, a latency vs mAP50 scatter,
   the deployments ledger, and the **Re-benchmark + gate** button.
-- **Quality** — verdict totals, verified boxes per class, and the verdict
-  backlog of unverified samples.
 - **Audit** — SAM + VLM reconciliation view: the decision funnel
   (candidates → SAM ok → VLM verdict → KEEP), per-class accept/drop/pending
   bars, the per-sample verdict table (filterable by verdict/class), and a
   detail panel with the reconciliation image the VLM judged, SAM hypothesis,
-  geometry metrics, and the six VLM booleans with failing conditions.
+  geometry metrics, and the six VLM booleans with failing conditions. The
+  detail panel's override control is the only human verdict touchpoint: flip
+  a sample's KEEP/DROP decision without any per-image review loop.
 - **Datasets** — dataset version table (train/val splits, verified counts) and
   golden-dataset status.
 - **Training** — pick a training run: best/latest mAP50, weights presence, and
   mAP50/recall epoch curves.
-- **Samples** — filter the sample grid (quality/status/camera/verified);
+- **Samples** — filter the sample grid (status/camera/verified);
   click a thumbnail for a lightbox with detection + Frigate bbox overlays.
 
-There are three POST actions: the **Re-benchmark + gate** button runs the
-`benchmark` and `gate` stages, the **Run Audit** action in the Overview
-pipeline panel runs the SAM + VLM reconciliation pipeline, and the Samples
-lightbox sets a sample's quality verdict (`useful` / `bad` / `duplicate` /
-`ignore`).
+There are two POST actions: the **Re-benchmark + gate** button runs the
+`benchmark` and `gate` stages, and the **Run Audit** action in the Overview
+pipeline panel runs the SAM + VLM reconciliation pipeline.
 
 Constraints, plainly:
 
@@ -200,7 +191,7 @@ frozen dataset versions provide the task-specific fine-tuning. If accuracy is
 short, grow/verify the collected data — adding COCO images is not a lever.
 
 What each step produces, measured on the **immutable golden dataset**
-(`data/golden/golden-v001/`, seeded from VLM-verified samples):
+(`data/golden/golden-v001/`, seeded from verified crop samples):
 
 - **Accuracy** — COCO-style `mAP50`, `mAP50-95`, precision, recall, F1,
   small-object recall, FP rate; per class and overall.
@@ -228,16 +219,98 @@ the hand-off for `train <model> <version> --real` + `deploy <model> <best.pt>
 > small for a statistically decisive mAP. Grow it by curating more verified
 > samples before trusting the verdict on its own.
 
+## Background false positives
+
+A camera whose plain background triggers a confident class (the cat camera is
+the classic case) keeps producing that class out of nowhere, and the golden
+dataset cannot show it: golden is built from **detection crops**, so every
+golden image contains an object. Precision and the FP-rate delta are therefore
+blind to a model that hallucinates on empty background.
+
+The fix has three parts, all in the pipeline:
+
+**1. Mine the background (measure + train).**
+
+```bash
+frigate-learn collect-background --days 3          # object-free, detector-shaped tiles
+frigate-learn collect-background --snapshot        # ... also from the cameras' quiet moments
+frigate-learn dataset build v010                  # they join train as empty labels
+```
+
+`collect-background` cuts tiles out of real frames in two ways, because neither
+source covers every camera on its own:
+
+* **event frames** (`--days 3`) — clean frames of *existing* events, no new
+  camera access and no motion tuning;
+* **the live feed** (`--snapshot`) — the camera's recording at a moment when its
+  event log is empty. This is the source that matters for a close-up camera: an
+  event frame is by definition a frame with an object in it, so a camera whose
+  detections span the frame (a cat filling the view) has *no* empty region left
+  to cut, and event mining stores nothing for it at all. Frigate 0.18 has no
+  `/api/snapshot`; the frame comes from
+  `GET /api/{camera}/recordings/{frame_time}/snapshot.jpg`, `snapshot_lag`
+  seconds in the past because recordings are written in segments.
+
+A tile is the same size as the stored region crops, so the training domain still
+matches, and it is never taken from a frame Frigate is tracking something in: the
+live pass skips a camera with an event inside `quiet_seconds`, and the box test
+still rejects any tile overlapping a recorded box within ±2 s. The live pass also
+*asks* the reader whether a tile is empty, unconditionally — a live frame has no
+boxes to test, and a wrongly emptied tile teaches a false negative. For event
+frames the same check is opt-in (`verify_presence`) because it costs a model
+call per candidate; without it, expect contamination, since the box test cannot
+see an object the tracker never evented.
+
+The tiles land in `data/background/manifest.jsonl` and become train-only,
+class-agnostic empty-label images, capped at `dataset.background_ratio` of the
+emitted positives. Frigate events the operator marks as false positives do the
+same thing (`source: frigate_fp`) and arrive through normal `collect`.
+
+**2. Score it, and calibrate per class.**
+
+```bash
+frigate-learn benchmark --background              # data/background-results.json
+```
+
+`fp_per_image` counts detections above `evaluation.background_conf_floor` on
+tiles that contain nothing. For every class that fires, the smallest
+`min_confidence` that removes all of its background hits — while costing at
+most `evaluation.background_recall_budget` of golden recall — is reported. A
+class with no safe threshold gets no recommendation: that answer is *retrain on
+background*, not *threshold harder*.
+
+**3. Gate on it.**
+
+`deployment.max_background_fp_per_image` and `deployment.background_fp_by_class`
+are absolute limits, checked with or without a baseline; a missing measurement
+fails with `background set not measured` rather than passing silently. The
+deploy step writes the calibrated per-class floors into the model manifest and
+renders them as commented `objects:`/`min_score` entries in
+`frigate-detector.yml` (frigate-learn never edits Frigate's config).
+
+Jitter matters here too: `training.augment` is forwarded to ultralytics
+(`cutmix`, `scale`, `translate`, …) so a handful of tiles from fixed cameras
+cannot be memorized. `copy_paste`/`erasing`/`auto_augment` are inert for
+detection in ultralytics 8.4.x and are skipped with a warning.
+
 ## Pipeline
 
 `frigate-learn run` executes the configured stages in order:
 
 ```
-collect → verify → build → train → benchmark → gate → deploy
+collect → collect-background → build → benchmark-before → train → benchmark → gate → deploy
 ```
 
+The golden dataset is benchmarked **twice** around training:
+`benchmark-before` scores the configured candidates before fine-tuning starts
+(giving the user a baseline to refer to during the nightly run), and
+`benchmark` re-scores golden after training including the freshly trained
+candidate so the gate has a before/after pair to compare. Both passes also
+score the mined background set, so the gate sees hallucination the golden set
+structurally cannot show.
+
 Each stage reports `executed | skipped | failed` (a skipped stage explains
-why — missing VLM config, ML extra not installed, no new dataset, golden
+why — ML extra not installed, no new dataset, golden
 missing, nothing trained, etc.), so a nightly cron can be launched
 unconditionally while humans only read the summary. Stages honour
 `automation.enable` / `automation.till`, `--steps`, `--until`, `--keep-going`
@@ -248,9 +321,9 @@ and `--days` (see `--help`). Dry-run is the default for `train`/`benchmark`/
 
 ```
 src/frigate_learn/
-├── cli.py                 # `frigate-learn` command (collect, inspect, triage, verify,
-│                          #   discover, dataset, import-coco, benchmark, train, gate,
-│                          #   deploy, run, status, db)
+├── cli.py                 # `frigate-learn` command (collect, collect-background,
+│                          #   inspect, discover, dataset, import-coco, benchmark,
+│                          #   train, gate, deploy, run, status, db)
 ├── run.py                 # P13: `run` pipeline orchestrator (collect…deploy)
 ├── config.py              # YAML config + env interpolation
 ├── db.py                  # SQLite + migration runner
@@ -268,24 +341,21 @@ src/frigate_learn/
 │   ├── sampling.py        # P3: temporal sampling within an event
 │   ├── dedup.py           # P3: SHA-256 + dHash near-duplicate suppression
 │   ├── discover.py        # P9: motion windows without collected evidence
+│   ├── background.py      # mine object-free detector-shaped tiles (negatives)
 │   └── external.py        # P10: COCO import as external samples
 ├── inspect/
-│   ├── report.py          # P2: HTML/exif report grouped by camera/day
-│   └── triage.py          # P2: per-sample / batch quality verdicts
+│   └── report.py          # P2: HTML/exif report grouped by camera/day
 ├── dataset/
 │   ├── yolo.py            # YOLO-labelfmt: normalization + validation
 │   ├── manifest.py        # JSONL manifest reader/writer
 │   ├── splits.py          # deterministic splits
 │   └── builder.py         # P5: versioned dataset builder
-├── annotation/
-│   ├── schema.py          # P4: strict VLM JSON schema + tolerant extractor
-│   ├── vlm.py             # P4: openai-compatible provider (retries + retry on bad JSON)
-│   └── verifier.py        # P4/P8: verification pipeline → verified annotations
 ├── evaluation/
 │   ├── metrics.py         # detector-agnostic metrics (precision/recall/F1/mAP…)
 │   ├── golden.py          # immutable golden dataset representation
 │   ├── benchmark.py       # P6: candidate benchmark runner
 │   ├── gate.py            # P11: evaluate_gate + deployments ledger
+│   ├── background.py      # background-set FP metrics + per-class min_confidence
 │   └── backends.py        # P6: ultralytics/onnx backend wrapper
 ├── training/
 │   ├── trainer.py         # P7: YOLO fine-tuning (real run needs `ml` extra)

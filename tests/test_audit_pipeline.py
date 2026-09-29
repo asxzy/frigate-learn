@@ -16,7 +16,13 @@ from PIL import Image
 
 from frigate_learn.audit.adapter import ManifestDatasetAdapter
 from frigate_learn.audit.pipeline import AuditPipeline, PipelineAbort, PipelineOptions
-from frigate_learn.audit.types import BoundingBox, Mask, SamResult, VlmResult
+from frigate_learn.audit.types import (
+    BoundingBox,
+    Mask,
+    PresenceVerdict,
+    SamResult,
+    VlmResult,
+)
 
 
 class FakeSam:
@@ -47,30 +53,37 @@ class FakeSam:
 
 
 class FakeVlm:
-    """VisualReconciler stand-in; configurable verdict."""
+    """VisualReconciler stand-in; configurable stage verdicts."""
 
-    def __init__(self, verdict: dict | None = None):
+    def __init__(self, verdict: dict | None = None, presence: bool | None = None):
         self.verdict = verdict or {
-            "bbox_covers_object": True,
-            "class_label": "person",
+            "label_agrees": True,
+            "box_covers_object": True,
         }
+        self.presence_verdict = presence
         self.calls = 0
+        self.presence_calls = 0
         self.seen_paths: list[str] = []
+        self.seen_labels: list[str] = []
 
     @property
     def vlm_key(self) -> str:
         return "fake-vlm:test:1"
 
-    def reconcile(self, image_path, class_options=None):
+    def agree(self, image_path, label):
         self.calls += 1
         self.seen_paths.append(str(image_path))
+        self.seen_labels.append(label)
         return VlmResult(**self.verdict, raw=dict(self.verdict))
 
-    def raise_transport(self):
-        self.verdict = None
+    def presence(self, image_path):
+        self.presence_calls += 1
+        self.seen_paths.append(str(image_path))
+        present = True if self.presence_verdict is None else self.presence_verdict
+        return PresenceVerdict(object_present=present, raw={"object_present": present})
 
 
-def _make_dataset(tmp_path: Path, n: int = 3, label="person") -> Path:
+def _make_dataset(tmp_path: Path, n: int = 3, label="person", box=None) -> Path:
     images = tmp_path / "images"
     objects = []
     for i in range(n):
@@ -81,7 +94,7 @@ def _make_dataset(tmp_path: Path, n: int = 3, label="person") -> Path:
             "id": f"s{i}",
             "image": f"img{i}.jpg",
             "class_name": label,
-            "bbox": [0.1, 0.1, 0.9, 0.9],
+            "bbox": list(box or [0.1, 0.1, 0.9, 0.9]),
             "normalized": True,
         })
     ann = tmp_path / "annotations"
@@ -129,32 +142,76 @@ def test_pipeline_keep_writes_exports(tmp_path):
     assert prov["decision"]["status"] == "KEEP"
     assert prov["sam"]["class_name"] == "person"
     assert prov["geometry"]["mask_area"] > 0
+    assert prov["vlm"]["agree"]["label_agrees"] is True
+    assert "presence" not in prov["vlm"]
 
 
 def test_pipeline_drop_writes_decision(tmp_path):
-    vlm = FakeVlm(verdict={
-        "bbox_covers_object": True,
-        "class_label": "",
-    })
-    pipeline = _pipeline(_make_dataset(tmp_path, n=1), vlm=vlm)
+    """SAM run-failure + stage-2 no object => confirmed false positive."""
+    sam = FakeSam(outcomes={"person": "fail"}, fail_kind="run")
+    vlm = FakeVlm(presence=False)
+    pipeline = _pipeline(_make_dataset(tmp_path, n=1), sam=sam, vlm=vlm)
     stats = pipeline.run()
     assert stats.accepted == 0
     assert stats.dropped == 1
+    assert stats.presence_checks == 1
+    assert stats.verified_false_positives == 1
     decision = json.loads((tmp_path / "audit" / "s0" / "decision.json").read_text())
     assert decision["decision"]["status"] == "DROP"
+    assert decision["decision"]["reason"] == "verified_false_positive"
     assert "object_present" in decision["decision"]["failing_conditions"]
     assert not (tmp_path / "training" / "positive" / "images" / "s0.jpg").exists()
 
 
-def test_pipeline_sam_failure_drops(tmp_path):
-    sam = FakeSam(outcomes={"person": "fail"})
-    pipeline = _pipeline(_make_dataset(tmp_path, n=1), sam=sam)
+def test_pipeline_sam_failure_drops_no_stage2(tmp_path):
+    """SAM backend failure (import kind): no stage 2, DROP sam_failure."""
+    sam = FakeSam(outcomes={"person": "fail"}, fail_kind="import")
+    vlm = FakeVlm()
+    pipeline = _pipeline(_make_dataset(tmp_path, n=1), sam=sam, vlm=vlm)
     stats = pipeline.run()
     assert stats.sam_fail == 1
     assert stats.dropped == 1
+    assert stats.presence_checks == 0
+    assert vlm.presence_calls == 0
     decision = json.loads((tmp_path / "audit" / "s0" / "decision.json").read_text())
     assert decision["decision"]["reason"] == "sam_failure"
     assert decision["provenance"]["vlm"]["error"] == "sam"
+    assert decision["provenance"]["vlm"]["error_kind"] == "import"
+
+
+def test_pipeline_sam_failure_stage2_object_present_drops(tmp_path):
+    sam = FakeSam(outcomes={"person": "fail"}, fail_kind="run")
+    vlm = FakeVlm(presence=True)
+    pipeline = _pipeline(_make_dataset(tmp_path, n=1), sam=sam, vlm=vlm)
+    stats = pipeline.run()
+    assert stats.dropped == 1
+    assert stats.presence_checks == 1
+    assert stats.verified_false_positives == 0
+    decision = json.loads((tmp_path / "audit" / "s0" / "decision.json").read_text())
+    assert decision["decision"]["reason"] == "verification_failed"
+    assert "object_present" not in decision["decision"]["failing_conditions"]
+
+
+def test_pipeline_vlm_disagreement_runs_stage2(tmp_path):
+    """Stage-1 disagreement (reader denies the label) triggers stage 2."""
+    sam = FakeSam(outcomes={"person": "cat"})  # SAM class mismatch
+    vlm = FakeVlm(verdict={"label_agrees": True, "box_covers_object": True}, presence=True)
+    pipeline = _pipeline(_make_dataset(tmp_path, n=1), sam=sam, vlm=vlm)
+    stats = pipeline.run()
+    assert vlm.presence_calls == 1
+    assert stats.presence_checks == 1
+    assert stats.accepted == 0
+    assert stats.dropped == 1
+    decision = json.loads((tmp_path / "audit" / "s0" / "decision.json").read_text())
+    assert decision["decision"]["reason"] == "verification_failed"
+
+
+def test_pipeline_reader_gets_label_only_no_candidate_list(tmp_path):
+    vlm = FakeVlm()
+    pipeline = _pipeline(_make_dataset(tmp_path, n=2), sam=FakeSam(), vlm=vlm)
+    pipeline.run()
+    assert vlm.seen_labels == ["person", "person"]
+    assert vlm.seen_paths and all(p.endswith("vlm.png") for p in vlm.seen_paths)
 
 
 def test_pipeline_resume_skips_finished(tmp_path):
@@ -291,12 +348,11 @@ def test_pipeline_limit(tmp_path):
 
 def test_pipeline_hard_negatives(tmp_path):
     dataset = _make_dataset(tmp_path, n=1)
-    vlm = FakeVlm(verdict={
-        "bbox_covers_object": True,
-        "class_label": "",
-    })
-    pipeline = _pipeline(dataset, sam=FakeSam(), vlm=vlm, hard_negatives_enabled=True)
-    pipeline.run()
+    sam = FakeSam(outcomes={"person": "fail"}, fail_kind="run")
+    vlm = FakeVlm(presence=False)
+    pipeline = _pipeline(dataset, sam=sam, vlm=vlm, hard_negatives_enabled=True)
+    stats = pipeline.run()
+    assert stats.hard_negatives_written == 1
     neg_image = tmp_path / "training" / "hard_negative" / "images" / "s0.jpg"
     assert neg_image.is_file()
     label = tmp_path / "training" / "hard_negative" / "labels" / "s0.txt"
@@ -305,17 +361,89 @@ def test_pipeline_hard_negatives(tmp_path):
     assert record["kind"] == "hard_negative"
 
 
+def test_pipeline_not_hard_negative_when_stage2_finds_object(tmp_path):
+    dataset = _make_dataset(tmp_path, n=1)
+    sam = FakeSam(outcomes={"person": "fail"}, fail_kind="run")
+    vlm = FakeVlm(presence=True)
+    pipeline = _pipeline(dataset, sam=sam, vlm=vlm, hard_negatives_enabled=True)
+    stats = pipeline.run()
+    assert stats.hard_negatives_written == 0
+    assert not (tmp_path / "training" / "hard_negative" / "images" / "s0.jpg").exists()
+
+
+def test_pipeline_random_backgrounds_are_box_crops(tmp_path):
+    """The sampled object-free box is the image; the whole crop is not."""
+    images = tmp_path / "images"
+    images.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (320, 320), (40, 90, 160)).save(images / "img0.jpg")
+    ann = tmp_path / "annotations"
+    ann.mkdir(exist_ok=True)
+    (ann / "manifest.json").write_text(
+        json.dumps({
+            "image_root": "images",
+            "objects": [{
+                "id": "s0",
+                "image": "img0.jpg",
+                "class_name": "person",
+                "bbox": [0.03, 0.03, 0.2, 0.2],
+                "normalized": True,
+            }],
+        }),
+        encoding="utf-8",
+    )
+
+    class _BigCropSam(FakeSam):
+        def predict(self, image, frigate_class, frigate_bbox):
+            mask = np.zeros((320, 320), dtype=bool)
+            mask[10:60, 10:60] = True
+            return SamResult(
+                class_name=frigate_class,
+                bbox=BoundingBox(10, 10, 60, 60),
+                mask=Mask(mask),
+                confidence=0.9,
+            )
+
+    pipeline = _pipeline(
+        tmp_path,
+        sam=_BigCropSam(),
+        vlm=FakeVlm(),
+        hard_negatives_enabled=True,
+        negative_sampling_enabled=True,
+        samples_per_crop=2,
+    )
+    pipeline.run()
+    written = sorted((tmp_path / "training" / "hard_negative" / "images").glob("s0-bg*.jpg"))
+    assert len(written) == 2
+    records = [
+        json.loads(l)
+        for l in (tmp_path / "training" / "hard_negative" / "provenance.jsonl")
+        .read_text()
+        .splitlines()
+    ]
+    boxes = [r["extra"]["background_box"] for r in records if r["kind"] == "random_background"]
+    assert len(boxes) == 2
+    for path, box in zip(written, boxes):
+        with Image.open(path) as img:
+            assert img.size == (int(box[2] - box[0]), int(box[3] - box[1]))
+            assert img.size[0] < 320 and img.size[1] < 320
+
+
 def test_pipeline_vlm_transport_pending_and_abort(tmp_path):
     dataset = _make_dataset(tmp_path, n=3)
     vlm = FakeVlm()
     vlm.verdict = None
     class _FlakyVlm(FakeVlm):
-        def reconcile(self, image_path, class_options=None):
+        def agree(self, image_path, label):
             self.calls += 1
             from frigate_learn.audit.vlm import VlmTransportError
 
             raise VlmTransportError("server down")
 
+        def presence(self, image_path):
+            self.presence_calls += 1
+            from frigate_learn.audit.vlm import VlmTransportError
+
+            raise VlmTransportError("server down")
 
     pipeline = _pipeline(dataset, sam=FakeSam(), vlm=_FlakyVlm())
     stats = pipeline.run(options=PipelineOptions(max_consecutive_vlm_errors=5))
@@ -357,7 +485,7 @@ def test_pipeline_resume_reprocesses_old_schema_vlm(tmp_path):
     assert stats2.cached_skipped == 0
     assert stats2.accepted == 1
     fresh = json.loads(decision_path.read_text())
-    assert fresh["provenance"]["vlm"]["bbox_covers_object"] is True
+    assert fresh["provenance"]["vlm"]["agree"]["label_agrees"] is True
 
 
 def test_stats_scan_audit_dir(tmp_path):

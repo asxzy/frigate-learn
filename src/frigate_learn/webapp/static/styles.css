@@ -69,6 +69,17 @@ body {
   font-weight: 600;
 }
 
+.banner-progress {
+  color: var(--lime);
+  background: rgba(0, 0, 0, 0.28);
+  border: 1px solid var(--green);
+  border-radius: 12px;
+  padding: 2px 10px;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
 .topbar {
   display: flex;
   align-items: center;
@@ -200,10 +211,9 @@ td.mono, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
   background: var(--panel);
 }
 
-.pill.pass, .pill.finished, .pill.useful, .pill.ok, .pill.executed { color: var(--lime); border-color: var(--green); background: var(--ok-tint); }
-.pill.fail, .pill.failed, .pill.bad { color: var(--red); border-color: var(--red); background: var(--fail-tint); }
-.pill.duplicate { color: var(--amber); border-color: var(--amber); background: var(--warn-tint); }
-.pill.ignore, .pill.skipped { color: var(--muted); border-color: var(--gray); background: var(--panel); }
+.pill.pass, .pill.finished, .pill.ok, .pill.executed { color: var(--lime); border-color: var(--green); background: var(--ok-tint); }
+.pill.fail, .pill.failed { color: var(--red); border-color: var(--red); background: var(--fail-tint); }
+.pill.skipped { color: var(--muted); border-color: var(--gray); background: var(--panel); }
 .pill.running { color: var(--blue); border-color: var(--blue); background: var(--blue-tint); }
 .pill.rev { color: var(--lime); border-color: var(--green); background: var(--ok-tint); }
 .pill.unrev { color: var(--amber); border-color: var(--amber); background: var(--warn-tint); }
@@ -339,6 +349,18 @@ button.btn:disabled { opacity: 0.5; cursor: not-allowed; }
 .thumb .pill { font-size: 11px; margin-left: 4px; }
 
 .thumb .badge-verify { position: absolute; top: 6px; right: 6px; color: var(--lime); font-weight: 700; font-size: 13px; text-shadow: 0 0 4px #000; }
+
+.badge-source {
+  display: inline-block;
+  margin-right: 6px;
+  padding: 0 5px;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  color: var(--amber, #f0a);
+  font-size: 10px;
+}
+
+.muted { color: var(--muted, #888); }
 
 .filter-bar {
   display: flex;
@@ -659,6 +681,21 @@ button.btn.btn-run:hover:not(:disabled) { border-color: var(--lime); }
 }
 
 .drawer-empty { color: var(--muted); font-style: italic; }
+
+.drawer-progress {
+  color: var(--lime);
+  background: var(--ok-tint);
+  border: 1px solid var(--green);
+  border-radius: 8px;
+  padding: 8px 12px;
+  margin-bottom: 14px;
+  font-size: 13px;
+}
+
+.live-progress {
+  color: var(--blue);
+  font-size: 12px;
+}
 
 table.jobs-table tbody tr { cursor: pointer; }
 table.jobs-table tbody tr:hover { background: var(--panel2); }

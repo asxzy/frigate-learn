@@ -21,9 +21,11 @@ from typing import Any
 import numpy as np
 from PIL import Image
 
-from .types import BoundingBox, Decision, SamResult, VlmResult
+from .types import BoundingBox, Decision, PresenceVerdict, SamResult, VlmResult
 
 CONTENT_HASH_MAX_SIDE = 512
+
+VLM_SCHEMA = "agree-v1"
 
 
 def _sha256_hex(data: bytes) -> str:
@@ -192,8 +194,8 @@ def load_vlm_cache(
         return None
     try:
         return VlmResult(
-            bbox_covers_object=bool(result["bbox_covers_object"]),
-            class_label=str(result.get("class_label") or ""),
+            label_agrees=bool(result["label_agrees"]),
+            box_covers_object=bool(result["box_covers_object"]),
             raw=result,
         )
     except KeyError:
@@ -208,10 +210,52 @@ def save_vlm_cache(
 ) -> None:
     sample_dir.mkdir(parents=True, exist_ok=True)
     payload = {
-        "meta": {"hash": expected_hash, "vlm_key": vlm_key},
+        "meta": {
+            "hash": expected_hash,
+            "vlm_key": vlm_key,
+            "schema": VLM_SCHEMA,
+        },
         "result": result.as_dict(),
     }
     write_json(sample_dir / "vlm.json", payload)
+
+
+def load_presence_cache(
+    sample_dir: Path,
+    expected_hash: str,
+    vlm_key: str,
+) -> PresenceVerdict | None:
+    entry = read_json(sample_dir / "vlm_presence.json")
+    if entry is None or not _meta_ok(entry.get("meta"), expected_hash=expected_hash, keys={"vlm_key": vlm_key}):
+        return None
+    result = entry.get("result")
+    if not isinstance(result, dict):
+        return None
+    try:
+        return PresenceVerdict(
+            object_present=bool(result["object_present"]),
+            raw=result,
+        )
+    except KeyError:
+        return None
+
+
+def save_presence_cache(
+    sample_dir: Path,
+    expected_hash: str,
+    vlm_key: str,
+    result: PresenceVerdict,
+) -> None:
+    sample_dir.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "meta": {
+            "hash": expected_hash,
+            "vlm_key": vlm_key,
+            "schema": VLM_SCHEMA,
+        },
+        "result": result.as_dict(),
+    }
+    write_json(sample_dir / "vlm_presence.json", payload)
 
 
 def vlm_input_is_cached(sample_dir: Path, expected_hash: str, sam_key: str) -> bool:
@@ -275,14 +319,17 @@ def save_decision(
 
 
 __all__ = [
+    "VLM_SCHEMA",
     "content_hash",
     "load_decision",
+    "load_presence_cache",
     "load_sam_cache",
     "load_vlm_cache",
     "read_json",
     "reconciliation_is_cached",
     "sample_hash",
     "save_decision",
+    "save_presence_cache",
     "save_reconciliation_cache",
     "save_sam_cache",
     "save_vlm_cache",

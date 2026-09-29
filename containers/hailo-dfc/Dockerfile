@@ -19,7 +19,8 @@ FROM ${BASE_IMAGE}
 
 ARG DFC_WHEEL=hailo_dataflow_compiler-3.34.0-py3-none-linux_x86_64.whl
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN apt-get -o Acquire::Retries=5 update && \
+    apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
         python3-pip python3-venv python3-dev build-essential pciutils && \
     rm -rf /var/lib/apt/lists/*
 

@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 
 from frigate_learn.evaluation.benchmark import CandidateResult
 from frigate_learn.evaluation.metrics import DetectionMetrics
+from frigate_learn.training.device import TorchProbe, resolve_device
 from frigate_learn.training.trainer import (
     Trainer,
     _safe_before_after,
@@ -179,8 +181,8 @@ def test_train_coco80_omits_none_overrides(config, db, monkeypatch):
     overrides = _FakeMaskedTrainer.instances[0].overrides
     assert "lr0" not in overrides
     assert "lrf" not in overrides
-    assert "device" not in overrides
     assert "freeze" not in overrides
+    assert overrides["device"] == resolve_device(config.training.device)
     assert overrides["seed"] == config.training.seed
 
 
@@ -220,8 +222,117 @@ def test_train_subset_keeps_yolo_path(config, db, monkeypatch):
     assert kwargs["name"] == "yolov8n-v001"
     assert kwargs["exist_ok"] is True
     assert kwargs["seed"] == config.training.seed
-    assert "device" not in kwargs
+    assert kwargs["device"] == resolve_device(config.training.device)
     assert "freeze" not in kwargs
     assert result.metrics == {"mAP50(B)": 0.8}
     expected_best = Path(kwargs["project"]) / "yolov8n-v001" / "weights" / "best.pt"
     assert result.weights_path == expected_best
+
+
+def test_augment_overrides_pass_through(config):
+    from frigate_learn.training.trainer import _augment_overrides
+
+    config.training.augment = {
+        "cutmix": 0.3, "scale": 0.7, "translate": 0.2, "degrees": "5.0",
+        "hsv_h": 0.02, "weight_decay": 0.001, "close_mosaic": 15,
+    }
+    assert _augment_overrides(config) == {
+        "cutmix": 0.3, "scale": 0.7, "translate": 0.2, "degrees": 5.0,
+        "hsv_h": 0.02, "weight_decay": 0.001, "close_mosaic": 15,
+    }
+
+
+def test_augment_overrides_reject_unknown_and_noop_keys(config):
+    from frigate_learn.training.trainer import _augment_overrides
+
+    config.training.augment = {
+        "mixup": 0.1,
+        "typo_scale": 0.5,
+        "copy_paste": 0.5,
+        "erasing": 0.4,
+        "auto_augment": "rand-m9-mstd0.5",
+        "scale": "not-a-number",
+    }
+    assert _augment_overrides(config) == {"mixup": 0.1}
+
+
+def test_augment_overrides_empty_by_default(config):
+    from frigate_learn.training.trainer import _augment_overrides
+
+    assert _augment_overrides(config) == {}
+
+
+def test_train_forwards_augment_overrides(config, db, monkeypatch):
+    config.training.augment = {"cutmix": 0.3, "close_mosaic": 15, "typo": 1.0}
+    _stub_dataset(config)
+    _FakeMaskedTrainer.instances.clear()
+    monkeypatch.setattr(
+        "frigate_learn.training.masked.MaskedDetectionTrainer", _FakeMaskedTrainer
+    )
+    Trainer(config, db).train("yolov8n", "v001")
+    overrides = _FakeMaskedTrainer.instances[0].overrides
+    assert overrides["cutmix"] == 0.3
+    assert overrides["close_mosaic"] == 15
+    assert "typo" not in overrides
+
+
+def _run_with_probe(config, db, monkeypatch, probe, *, device=None):
+    _stub_dataset(config)
+    _FakeMaskedTrainer.instances.clear()
+    monkeypatch.setattr(
+        "frigate_learn.training.masked.MaskedDetectionTrainer", _FakeMaskedTrainer
+    )
+    monkeypatch.setattr("frigate_learn.training.device.probe_torch", lambda: probe)
+    monkeypatch.delenv("PYTORCH_ENABLE_MPS_FALLBACK", raising=False)
+    Trainer(config, db).train("yolov8n", "v001", device=device)
+    return _FakeMaskedTrainer.instances[0].overrides
+
+
+def test_train_auto_resolves_mps_on_apple_silicon(config, db, monkeypatch):
+    overrides = _run_with_probe(
+        config, db, monkeypatch, TorchProbe(mps=True, mps_built=True)
+    )
+    assert overrides["device"] == "mps"
+    import os
+
+    assert os.environ["PYTORCH_ENABLE_MPS_FALLBACK"] == "1"
+
+
+def test_train_auto_prefers_cuda(config, db, monkeypatch):
+    probe = TorchProbe(cuda=True, cuda_count=1, mps=True, mps_built=True)
+    overrides = _run_with_probe(config, db, monkeypatch, probe)
+    assert overrides["device"] == "cuda:0"
+
+
+def test_train_mps_flag_falls_back_when_absent(config, db, monkeypatch):
+    overrides = _run_with_probe(config, db, monkeypatch, TorchProbe(), device="mps")
+    assert overrides["device"] == "cpu"
+
+
+def test_train_cuda_request_falls_back_to_mps(config, db, monkeypatch):
+    probe = TorchProbe(mps=True, mps_built=True)
+    overrides = _run_with_probe(config, db, monkeypatch, probe, device="cuda:0")
+    assert overrides["device"] == "mps"
+
+
+def test_train_omits_device_when_torch_absent(config, db, monkeypatch):
+    overrides = _run_with_probe(config, db, monkeypatch, None)
+    assert "device" not in overrides
+
+
+def test_dry_run_never_probes_torch(config, db, monkeypatch):
+    _stub_dataset(config)
+
+    def _boom():
+        raise AssertionError("a dry run must not need torch")
+
+    monkeypatch.setattr("frigate_learn.training.device.probe_torch", _boom)
+    result = Trainer(config, db).train("yolov8n", "v001", dry_run=True)
+    assert result.dry_run is True
+
+
+def test_train_logs_the_resolved_device(config, db, monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger="frigate_learn")
+    _run_with_probe(config, db, monkeypatch, TorchProbe(mps=True, mps_built=True))
+    lines = [r.getMessage() for r in caplog.records if r.name == "frigate_learn"]
+    assert any("training device device=mps requested=auto" in line for line in lines)

@@ -12,6 +12,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from .decision import REASON_VERIFIED_FALSE_POSITIVE
 from .pipeline import AuditStats
 
 
@@ -36,6 +37,9 @@ def scan_audit_dir(audit_root: str | Path) -> AuditStats:
         decision = entry.get("decision", {})
         status = decision.get("status")
         reason = decision.get("reason")
+        vlm_block = provenance.get("vlm") or {}
+        if vlm_block.get("presence") is not None or vlm_block.get("presence_error") is not None:
+            stats.presence_checks += 1
         if status == "KEEP":
             stats.agreements += 1
             stats.accepted += 1
@@ -52,6 +56,10 @@ def scan_audit_dir(audit_root: str | Path) -> AuditStats:
         else:
             stats.dropped += 1
             stats.disagreements += 1
+            if "object_present" in (decision.get("failing_conditions") or []):
+                stats.hard_negatives_written += 1
+            if reason == REASON_VERIFIED_FALSE_POSITIVE:
+                stats.verified_false_positives += 1
             if provenance.get("sam", {}).get("class_name"):
                 stats.sam_ok += 1
             if reason in ("vlm_failure", "vlm_malformed"):
@@ -82,6 +90,8 @@ def render_stats(stats: AuditStats) -> str:
     val_vlmcalls = d["vlm_calls"]
     val_vlmfail = d["vlm_fail"]
     val_vlmtrans = d["vlm_transport"]
+    val_presence = d["presence_checks"]
+    val_vfp = d["verified_false_positives"]
     val_agree = d["agreements"]
     val_disagree = d["disagreements"]
     val_accepted = d["accepted"]
@@ -98,6 +108,8 @@ def render_stats(stats: AuditStats) -> str:
     lines.append(f"VLM calls:              {val_vlmcalls}")
     lines.append(f"VLM failures:           {val_vlmfail}")
     lines.append(f"VLM transport (pending):{val_vlmtrans}")
+    lines.append(f"Presence checks:        {val_presence}")
+    lines.append(f"Verified false positives:{val_vfp}")
     lines.append(f"SAM/VLM agreements:     {val_agree}")
     lines.append(f"SAM/VLM disagreements:  {val_disagree}")
     lines.append(f"Accepted samples:       {val_accepted}")

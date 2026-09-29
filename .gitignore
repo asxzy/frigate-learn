@@ -36,3 +36,6 @@ data/previews/
 *.pt
 runs/
 .hf-cache/
+
+# Hailo DFC / SDK scratch output
+*.log

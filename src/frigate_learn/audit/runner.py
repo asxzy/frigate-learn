@@ -18,22 +18,32 @@ class AuditRunError(Exception):
     """Raised when the audit run cannot start (missing input, bad config)."""
 
 
-def build_adapter(input_path: Path):
+def build_adapter(input_path: Path, assume_crop: bool | None = None):
     """Build a DatasetAdapter from the input path.
 
     Recognizes, in order: a SQLite database file (``data/frigate.db`` or
     ``data/frigate_learn.db``), a dataset root containing either database
     (images resolved against ``<root>/images``), and a manifest root
     (``annotations/manifest.json`` or ``manifest.json`` at the root).
+
+    ``assume_crop`` forwards the collection mode to the DB adapter: crop-mode
+    data (``collection.region_crop``) stores boxes normalized to the stored
+    crop, and the DB does not record that fact, so the adapter must be told
+    via ``assume_crop=True`` (manifest datasets declare their own
+    coordinate space and ignore it).
     """
     from .adapter import FrigateDatabaseAdapter, ManifestDatasetAdapter
 
     if input_path.is_file() and input_path.suffix == ".db":
-        return FrigateDatabaseAdapter(input_path)
+        return FrigateDatabaseAdapter(input_path, assume_crop=assume_crop or False)
     for db_name in ("frigate_learn.db", "frigate.db"):
         db_file = input_path / db_name
         if db_file.is_file():
-            return FrigateDatabaseAdapter(db_file, images_root=input_path / "images")
+            return FrigateDatabaseAdapter(
+                db_file,
+                images_root=input_path / "images",
+                assume_crop=assume_crop or False,
+            )
     if ((input_path / "annotations" / "manifest.json").is_file()
             or (input_path / "manifest.json").is_file()):
         return ManifestDatasetAdapter(input_path)
@@ -73,7 +83,16 @@ def build_sam_teacher(audit):
 
 
 def build_reconciler(audit):
-    """Build the VLM reconciler from config."""
+    """Build the blind-reading reconciler from config.
+
+    ``audit.models.decider.enabled`` selects the on-device decider-2b-vision
+    model instead of the oMLX VLM endpoint; both return the same
+    ``VlmResult`` verdict shape, so the decision engine is identical.
+    """
+    if audit.decider.enabled:
+        from .decider import DeciderReconciler
+
+        return DeciderReconciler(model=audit.decider.model, max_side=audit.decider.max_side)
     from .vlm import build_reconciler as _build_reconciler
 
     return _build_reconciler(
@@ -120,7 +139,7 @@ def run_audit(
     if not in_path.exists():
         raise AuditRunError(f"input path does not exist: {in_path}")
 
-    adapter = build_adapter(in_path)
+    adapter = build_adapter(in_path, assume_crop=config.collection.region_crop)
     sam_teacher = build_sam_teacher(audit)
     reconciler = build_reconciler(audit)
     gates = build_gates(audit)
@@ -144,9 +163,12 @@ def run_audit(
         samples_per_crop=neg_per_crop,
     )
 
+    cfg_labels = list(audit.labels)
+    effective_filter = tuple(dict.fromkeys([*class_filter, *cfg_labels]))
     options = PipelineOptions(
         limit=limit,
-        classes=list(class_filter),
+        classes=list(effective_filter),
+        ontology=cfg_labels or None,
         sam_only=sam_only,
         resume=resume,
         max_consecutive_vlm_errors=audit.max_consecutive_vlm_errors,

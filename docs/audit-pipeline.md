@@ -2,15 +2,31 @@
 
 Curates an existing Frigate detection dataset into YOLO training material
 without touching the Frigate vocabulary. For every stored detection crop the
-pipeline runs SAM 3.1 (MLX) as an independent segmenter, computes
-deterministic geometry checks, renders a reconciliation image, and asks an
-oMLX VLM for an *independent* reading of the crop. The VLM is blind: it only
-sees the crop with the Frigate box drawn on it, never any class label, and
-reports 1) whether the box covers the object and 2) its own label for the
-object. Agreement is computed afterwards by the decision engine: SAM's class
-vs the VLM's class, plus deterministic SAM↔Frigate-bbox alignment gates.
-Labels and classes always come from the Frigate vocabulary; SAM and the VLM
-can only confirm or reject them.
+pipeline runs a **two-stage auditor agreement protocol**:
+
+* **Stage 1 (verification).** SAM 3.1 (MLX) and a blind reader (oMLX VLM,
+  or the on-device decider-2b-vision model) are each asked whether the box
+  actually contains the Frigate label. SAM ground-truths the label inside
+  the box; the reader answers the strict question `label_agrees` +
+  `box_covers_object`. A sample is KEEP only when **all auditors agree** and
+  the deterministic geometry gates pass.
+* **Stage 2 (presence fallback).** Only when the stage-1 auditors do *not*
+  all agree, the reader is asked the label-free question *is any object
+  present?* A confirmed "no object" (SAM found nothing either) is a
+  **confirmed false positive**: the crop becomes a **hard negative**. Any
+  other disagreement is a DROP.
+
+The protocol never enumerates the label vocabulary — the reader is never
+shown a list of candidate classes — so the audit is independent of how many
+categories the deployment uses. Labels and classes always come from the
+Frigate vocabulary; the auditors can only confirm or reject them.
+
+Naming the Frigate label in stage 1 means the reader is *told* which class
+is claimed (the pre-v4 "blind identification" design deliberately hid it).
+Two properties guard against a lazy over-confirming reader: a KEEP now
+requires **two independent agreements** (SAM grounding + the reader), and an
+empty crop still fails the label-free stage 2, which also produces the hard
+negatives.
 
 ## Commands
 
@@ -30,7 +46,7 @@ VLM), `--stats-json`, `--no-hard-negatives`, `--negative-samples N`.
 
 Audit runs register a job in the dashboard's Jobs drawer and stream a live
 log tail (start / per-sample outcomes / finish summary) into it as they run;
-the same applies to `collect` and `verify` runs.
+the same applies to `collect` runs.
 
 ## Inputs (the adapter auto-detects, in order)
 
@@ -45,16 +61,39 @@ the same applies to `collect` and `verify` runs.
 Boxes are normalized to absolute `xyxy` pixels in crop space by the adapter
 and clamped to the crop. Everything else in the pipeline speaks crop pixels.
 
+### Data distribution: the stored image must be the detector input
+
+The training-domain invariant: whatever the Frigate detector sends to its
+model at inference is exactly what collection must store and what training /
+golden eval consume — nothing else. The detector works on the server-side
+region crop of the event box, so `collection.region_crop` now defaults to
+`true` (`crop=1&height=<H>` snapshots; height defaults to
+`training.image_size`). Full-frame storage is a legacy opt-out
+(`collection.region_crop: false` or `collect --no-region-crop`) and must only
+be used when the detector genuinely receives full frames. The two modes must
+never be mixed inside one dataset: crop-trained weights regress on
+full-frame evaluation and vice versa.
+
+Crop-mode data stores its boxes on the sample row (no `annotations` rows;
+one sample per event) with the box normalized to the stored crop. The DB does
+not record that fact, so the audit wires the collection mode through to the
+adapter: `build_adapter(..., assume_crop=collection.region_crop)` — DB inputs
+are interpreted crop-relative in crop mode, frame-relative otherwise (manifest
+inputs declare their own coordinate space and are unaffected).
+
 ## Config (`audit:` section)
 
 ```yaml
 audit:
-  pipeline_version: 1            # bump to invalidate all caches
+  pipeline_version: 4            # bump to invalidate all caches
   max_consecutive_vlm_errors: 5  # abort when the VLM server stays down
   input: "data"
   output: "audit"                # per-sample caches + decisions + provenance
   training: "training_audit"     # positive/ + hard_negative/ + classes.txt
-  hard_negatives_enabled: false  # export VLM-confirmed false positives
+  labels: []                     # empty = audit every label in the DB; set to a
+                                 # copy of `classes:` to only audit labels the
+                                 # dataset builder can emit (saves reader calls)
+  hard_negatives_enabled: false  # export reader-confirmed false positives
   negative_sampling_enabled: false
   samples_per_crop: 0            # optional in-crop background negatives
   models:
@@ -80,6 +119,10 @@ audit:
       timeout_seconds: 180     # hard wall-clock deadline per attempt (slow/stalled servers cannot hang a run)
       max_retries: 2
       json_mode: true
+    decider:
+      enabled: false            # on-device decider-2b-vision source; OFF by default
+      model: "Mapika/decider-2b-vision"
+      max_side: 1024            # downscale the input image's longest side (VLM parity)
   geometry:
     min_mask_area: 0             # all gates opt-in (record-only by default)
     min_bbox_iou: 0.0
@@ -88,32 +131,77 @@ audit:
     min_mask_frigate_containment: 0.0
 ```
 
+`audit.models.decider.enabled: true` swaps the reader: the local
+`Mapika/decider-2b-vision` decision model (image + lettered options, one
+forward pass, no generation) replaces the oMLX VLM endpoint. It runs the
+same two stages — stage 1: "does the marked rectangle contain a `<label>`?",
+"does it tightly cover it?"; stage 2: "is any object present?" — and returns
+the same strict verdict shapes, so the decision rule, caches and stats are
+unchanged; only the reader differs. Disabled by default; nothing is
+imported, downloaded or run while disabled.
+
 ## Pipeline (one object at a time)
 
 1. load the existing crop (never re-crops, never loads full frames)
-2. SAM 3.1 (cached): mask, refined bbox, class hypothesis from the Frigate
-   vocabulary only
+2. SAM 3.1 (cached): mask, refined bbox, and its grounding read of the
+   Frigate label inside the box (auditor 1)
 3. deterministic geometry metrics (IoU, edges, mask/bbox ratios) — this is
    where the SAM segment is checked against the Frigate bbox
 4. render the full-overlay reconciliation image (cached, for humans) and a
-   separate blind VLM input (crop + Frigate box only, no SAM box, no mask,
-   no label text)
-5. VLM independent verdict: `bbox_covers_object` (bool) and `class_label`
-   (its own label for the object, `""` when nothing is present). The model
-   is prompted with the label vocabulary as the answer set — never with the
-   expected class — and its label is canonicalized (common synonyms
-   resolved) at aggregation time. Malformed or transport-failed answers are
-   DROP/PENDING, never a guess.
-6. the one conservative rule: KEEP only when SAM is valid, the VLM verdict
-   passes, the independent SAM and VLM class readings agree
-   (`class_mismatch` otherwise), and any configured geometry gates pass
+   separate reader input (crop + Frigate box only, no SAM box, no mask text)
+5. stage-1 reader verdict (cached): `label_agrees` and `box_covers_object`
+   for the Frigate label (auditor 2). The question names the label — there
+   is no candidate list, so the protocol is category-count independent.
+   Malformed answers are DROP, transport failures PENDING, never a guess.
+6. the two-stage rule:
+   * all auditors agree (SAM result whose class canonicalizes to the label,
+     AND `label_agrees` + `box_covers_object`) plus geometry gates ⇒ KEEP
+   * otherwise stage 2 (cached): the label-free presence question
+     `object_present`;
+     * no object (and SAM did not agree) ⇒ DROP
+       `verified_false_positive` — a confirmed false positive, exported as
+       a hard negative when enabled
+     * no object but SAM had agreed (contradictory) ⇒ DROP
+       `verification_failed` — never a hard negative
+     * an object is present ⇒ DROP `verification_failed` (unresolved
+       disagreement)
 7. write provenance; export positives (images/labels/masks) and, when
-   enabled, hard negatives (crops where the VLM found no object = confirmed
-   false positives)
+   enabled, hard negatives (crops where both auditors found no object)
 
 Accepted samples land in `<training>/positive/{images,labels,masks}/`,
 `provenance.jsonl` and `classes.txt` (class id = line index). Hard negatives
 and optional random backgrounds land in `<training>/hard_negative/`.
+
+## Hard negatives in training
+
+A hard negative is a **DROP decision with reason**
+`verified_false_positive` **whose `failing_conditions` includes
+`object_present`**: stage 2 found no object in the Frigate box, and SAM
+never agreed either — an independent pair of readings confirms nothing is
+present in the crop, i.e. a *confirmed false positive* from the base
+detector. Contradictory (SAM agreed, stage 2 says no object) and unresolved
+(stage 2 finds an object) disagreements are DROP `verification_failed` and
+never exported as negatives.
+
+With `audit.hard_negatives_enabled: true` those crops are exported to
+`<training>/hard_negative/` with empty label files. The dataset builder then
+consumes them natively: when `dataset.audited_only` and
+`dataset.hard_negatives` are on (both default), every sample whose audit
+decision is DROP with the no-object condition is written to the **train split
+only** as an empty-label image (ground truth has no boxes), so the detector
+sees realistic empty crops from its own distribution and learns not to
+hallucinate there. Ultralytics treats empty-label images as background
+samples (`cache_labels` counts them as "backgrounds"); val/test stay
+box-clean so splits keep measuring detection quality. Hard negatives are
+class-agnostic (they survive `--label` filters), never count toward
+`max_per_class`, and are exempt from the KEEP phash dedup (they cannot be a
+near-duplicate of a positive: a crop is either KEEP or DROP). `dataset build
+--no-hard-negatives` opts out per build.
+
+Optional in-crop `random_background` negatives (`negative_sampling_enabled` +
+`samples_per_crop`) remain an audit-export-only feature: their synthetic ids
+(`{sid}-bgN`) do not map to database samples, so the builder does not pick
+them up.
 
 ## Determinism, caches and resume
 
@@ -123,10 +211,12 @@ model config (weight source, resolution, confidence threshold, candidate
 classes; in remote mode: `sam3-http:<base_url>:<model>`) and the VLM key from the endpoint base URL, model, temperature and
 json mode — so changing any of those invalidates the matching caches and
 `--resume` re-decides affected samples. A rerun reuses SAM, reconciliation and
-VLM caches; `--resume` skips samples with a valid final KEEP/DROP decision and
-retries PENDING ones. Decisions written by the *old* biased VLM schema (six
-self-confirming booleans that were told the expected class) are detected and
-refreshed on the next `--resume`: those samples get a fresh blind VLM reading
+both reader caches (`vlm.json` = stage 1, `vlm_presence.json` = stage 2);
+`--resume` skips samples with a valid final KEEP/DROP decision and
+retries PENDING ones. Decisions written under *older* reader schemas —
+the pre-v3 six self-confirming booleans told the expected class, or the v3
+blind-identification schema (`class_label`) — are detected and refreshed on
+the next `--resume`: those samples get a fresh stage-1/stage-2 reading
 without re-running SAM. A cached `sam_failure` DROP recorded while `sam3_mlx`
 was missing (provenance `vlm.error_kind == "import"`) is refreshed on the next
 `--resume` once the backend is importable — install `sam3_mlx` and resume to

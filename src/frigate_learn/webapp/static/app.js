@@ -1,28 +1,14 @@
 const POLL_MS = 5000;
-const QUALITIES = ["useful", "bad", "duplicate", "ignore"];
 const MAP50_KEY = "metrics/mAP50(B)";
 const RECALL_KEY = "metrics/recall(B)";
 
-const QUALITY_LABELS = {
-  useful: "Useful",
-  bad: "Bad",
-  duplicate: "Duplicate",
-  ignore: "Ignore",
-};
-
-const QUALITY_DESC = {
-  useful: "keep — usable detection, good for training",
-  bad: "reject — no usable object or corrupt frame",
-  duplicate: "reject — same detection as another sample",
-  ignore: "exclude — not relevant to this model",
-};
-
 const STEP_LABELS = {
   collect: ["Collect", "pull new detections and snapshots from Frigate"],
-  verify: ["Verify", "label unverified samples with the VLM and write verified annotations"],
+  "collect-background": ["Mine background", "cut object-free detector-shaped tiles from event frames"],
   build: ["Build", "emit a versioned YOLO dataset with deterministic splits"],
+  "benchmark-before": ["Baseline", "score candidates on golden and on mined background before training"],
   train: ["Train", "fine-tune the configured YOLO model on the latest dataset"],
-  benchmark: ["Benchmark", "score candidates against the golden dataset"],
+  benchmark: ["Benchmark", "score candidates against golden and mined background after training"],
   gate: ["Gate", "compare candidates with the baseline and record the verdict"],
   deploy: ["Deploy", "compile the winning weights to HEF for Hailo"],
 };
@@ -31,7 +17,6 @@ const JOB_KIND_LABELS = {
   pipeline: "Pipeline",
   audit: "Audit",
   collect: "Collect",
-  verify: "Verify",
 };
 
 function jobKindLabel(type) {
@@ -110,9 +95,9 @@ function pill(cls, text) {
   return `<span class="pill ${esc(cls)}">${esc(text)}</span>`;
 }
 
-function pillNode(text, quality, title) {
+function pillNode(text, cls, title) {
   const span = document.createElement("span");
-  span.className = "pill " + (quality || "");
+  span.className = "pill " + (cls || "");
   span.textContent = text;
   if (title) span.title = title;
   return span;
@@ -191,11 +176,6 @@ function renderPipelinePanel(data) {
   limitWrap.appendChild(h("span", "option-unit", "items"));
   runOptions.appendChild(limitWrap);
   panel.appendChild(runOptions);
-
-  if (!data.vlm_enabled) {
-    panel.appendChild(h("div", "audit-banner",
-      "VLM is disabled (vlm.enabled=false) — the Verify stage will be skipped until it is enabled."));
-  }
 
   const controls = h("div", "buttons-row");
   const dryLab = h("label", null);
@@ -339,6 +319,7 @@ let drawerRendering = false;
 
 function closeDrawer() {
   drawerJobId = null;
+  drawerDismissed = true;
   if (drawerTimer) { clearInterval(drawerTimer); drawerTimer = null; }
   const d = $("#drawer");
   d.hidden = true;
@@ -393,6 +374,11 @@ async function renderJobDrawer(jobId) {
       meta.appendChild(h("div", "v", v === null || v === undefined || v === "" ? "—" : String(v)));
     }
     body.appendChild(meta);
+    if (job.status === "running" && job.type === "audit" && liveAuditStats && liveAuditStats.total) {
+      const s = liveAuditStats;
+      body.appendChild(h("div", "drawer-progress",
+        `${num(s.total, 0)} decided · ${num(s.accepted, 0)} accepted · ${num(s.dropped, 0)} dropped · ${num(s.pending, 0)} pending`));
+    }
     if (job.error) {
       body.appendChild(h("div", "drawer-error", job.error));
     }
@@ -573,7 +559,6 @@ function renderLineChart(container, xs, series) {
 const views = {
   overview: { fn: renderOverview, loaded: false, stale: false },
   benchmark: { fn: renderBenchmark, loaded: false, stale: false },
-  quality: { fn: renderQuality, loaded: false, stale: false },
   audit: { fn: renderAudit, loaded: false, stale: false },
   datasets: { fn: renderDatasets, loaded: false, stale: false },
   training: { fn: renderTraining, loaded: false, stale: false },
@@ -635,14 +620,6 @@ async function renderOverview(sec) {
     `verified ${data.samples.verified} / unverified ${data.samples.unverified}`));
   cards.appendChild(countCard("Cameras", data.cameras.length, data.cameras.join(", ") || "none"));
   cards.appendChild(countCard("Disk free", fmtBytes(data.disk_free_bytes), "dataset root"));
-  cards.appendChild(countCard("VLM", data.vlm_enabled ? "enabled" : "disabled",
-    "labels samples in the Verify stage"));
-  const quals = Object.keys(data.samples)
-    .filter((k) => k.startsWith("quality_"))
-    .filter((k) => data.samples[k] > 0)
-    .map((k) => `${QUALITY_LABELS[k.slice(8)] || k.slice(8)}=${data.samples[k]}`)
-    .join(", ");
-  cards.appendChild(countCard("Quality verdicts", quals || "none", "per-verdict sample counts"));
   cards.appendChild(countCard("Auto pipeline", data.auto_enable.length,
     data.auto_enable.map((s) => (STEP_LABELS[s] || [s])[0]).join(", ") || "none"));
   cards.appendChild(countCard("Next dataset", data.next_build_version || "—", "version the next build will emit"));
@@ -665,10 +642,15 @@ async function renderOverview(sec) {
     const tbody = table.querySelector("tbody");
     for (const j of jobs) {
       const tr = h("tr");
+      let jobStatus = pill(j.status, j.status);
+      if (j.status === "running" && j.type === "audit" && liveAuditStats && liveAuditStats.total) {
+        const s = liveAuditStats;
+        jobStatus += ` <span class="live-progress">${num(s.total, 0)} decided · ${num(s.accepted, 0)} accepted</span>`;
+      }
       tr.innerHTML = `
         <td class="mono">${esc(j.id.slice(0, 8))}</td>
         <td>${esc(jobKindLabel(j.type))}</td>
-        <td>${pill(j.status, j.status)}</td>
+        <td>${jobStatus}</td>
         <td>${esc(fmtTs(j.started_at))}</td>
         <td>${esc(fmtDur(j.started_at, j.finished_at))}</td>
         <td>${esc(j.error || "")}</td>`;
@@ -719,6 +701,78 @@ function drawChips(strip, steps, reports) {
   }
 }
 
+async function renderBackgroundPanel(sec) {
+  let bg;
+  try {
+    bg = await api("/api/background");
+  } catch (e) {
+    sec.appendChild(h("div", "placeholder", e.message));
+    return;
+  }
+  const set = bg.set || {};
+  const limits = bg.limits || {};
+  const limitText = limits.max_background_fp_per_image === null ||
+    limits.max_background_fp_per_image === undefined
+    ? "no fp limit set"
+    : `limit ${num(limits.max_background_fp_per_image, 4)} fp/image`;
+  sec.appendChild(h("div", "status-line",
+    `set ${set.exists ? esc(set.root) : "not mined yet"} · ` +
+    `${set.images || 0} tiles · ${(set.cameras || []).length} cameras · ${limitText}` +
+    ` · updated ${fmtTs(bg.results_updated_at) || "—"}`));
+  if (!set.exists) {
+    sec.appendChild(h("div", "placeholder",
+      "run “frigate-learn collect-background” to mine object-free tiles, then re-benchmark"));
+    return;
+  }
+  if (!set.configured) {
+    sec.appendChild(h("div", "placeholder",
+      `tiles mined into ${esc(set.root)} but evaluation.background_set is not set in config.yaml — ` +
+      "they are not being scored or gated"));
+  }
+  const results = bg.results || [];
+  if (!results.length) {
+    sec.appendChild(h("div", "placeholder",
+      "background set exists but has not been scored — run “Re-benchmark + gate” above"));
+    return;
+  }
+  const table = h("table");
+  table.innerHTML = `
+    <thead><tr><th>model</th><th>fp / image</th><th>tiles</th>
+    <th>classes firing</th><th>recommended min_confidence</th></tr></thead>
+    <tbody></tbody>`;
+  const tbody = table.querySelector("tbody");
+  for (const r of results) {
+    const classes = Object.keys(r.per_class || {}).sort();
+    const advice = r.thresholds || {};
+    const cells = classes.map((c) => {
+      const a = advice[c];
+      if (!a) return `<span class="mono">${esc(c)} ${num(r.per_class[c])}</span>`;
+      const v = a.recommended_min_confidence === null || a.recommended_min_confidence === undefined
+        ? `<span class="muted" title="no background hit above the confidence floor">&ndash;</span>`
+        : a.within_budget
+          ? `<b>${num(a.recommended_min_confidence, 2)}</b>`
+          : `<span title="no threshold within the recall budget">none</span>`;
+      const cost = a.golden_recall_at_threshold === null || a.golden_recall_at_threshold === undefined
+        ? ""
+        : ` (${num(a.golden_recall_at_floor, 3)}→${num(a.golden_recall_at_threshold, 3)})`;
+      return `<span class="mono">${esc(c)} ${v}${cost ? ` <span class="muted">${cost}</span>` : ""}</span>`;
+    });
+    const tr = h("tr");
+    tr.innerHTML = `
+      <td>${esc(r.name)}</td>
+      <td>${num(r.fp_per_image, 4)}</td>
+      <td>${num(r.images)}</td>
+      <td>${esc(classes.join(", ")) || "—"}</td>
+      <td>${cells.join("<br>") || "—"}</td>`;
+    tbody.appendChild(tr);
+  }
+  sec.appendChild(table);
+  sec.appendChild(h("div", "status-line",
+    "fp/image counts detections above the confidence floor on object-free tiles; " +
+    "min_confidence is the per-class floor that removes them within the recall budget " +
+    "(golden recall shown as floor→threshold)"));
+}
+
 async function renderBenchmark(sec) {
   const data = await api("/api/benchmark");
   const deps = await api("/api/deployments");
@@ -755,6 +809,33 @@ async function renderBenchmark(sec) {
   btnRow.appendChild(btnStatus);
   sec.appendChild(btnRow);
 
+  sec.appendChild(tableCaption("Pre-training baseline (golden before training)"));
+  const baseline = data.baseline_results || [];
+  if (!baseline.length) {
+    sec.appendChild(h("div", "placeholder", "no baseline yet — run the nightly or “Re-benchmark + gate” to write one"));
+  } else {
+    const table = h("table");
+    table.innerHTML = `
+      <thead><tr><th>model</th><th>mAP50</th><th>mAP50-95</th>
+      <th>recall</th><th>fp rate</th><th>latency ms</th><th>cpu %</th></tr></thead>
+      <tbody></tbody>`;
+    const tbody = table.querySelector("tbody");
+    for (const r of baseline) {
+      const m = r.metrics || {};
+      const tr = h("tr");
+      tr.innerHTML = `
+        <td>${esc(r.name)}</td>
+        <td>${num(m.map50)}</td>
+        <td>${num(m.map50_95)}</td>
+        <td>${num(m.recall)}</td>
+        <td>${num(m.false_positive_rate)}</td>
+        <td>${num(m.latency_ms, 1) || "—"}</td>
+        <td>${num(m.cpu_percent, 1) || "—"}</td>`;
+      tbody.appendChild(tr);
+    }
+    sec.appendChild(table);
+  }
+
   sec.appendChild(tableCaption("Candidates"));
   const results = data.results || [];
   if (!results.length) {
@@ -787,6 +868,9 @@ async function renderBenchmark(sec) {
     }
     sec.appendChild(table);
   }
+
+  sec.appendChild(tableCaption("Mined background (false positives on plain camera background)"));
+  await renderBackgroundPanel(sec);
 
   sec.appendChild(tableCaption("Latency vs mAP50"));
   const points = results
@@ -829,77 +913,14 @@ async function renderBenchmark(sec) {
   }
 }
 
-async function renderQuality(sec) {
-  const [data, backlog] = await Promise.all([
-    api("/api/quality"),
-    api("/api/samples?verified=0&limit=20"),
-  ]);
-  sec.innerHTML = "";
-  const cards = h("div", "cards");
-  cards.appendChild(countCard("Samples", data.total, `with verified boxes: ${data.one_class_boxes}`));
-  cards.appendChild(countCard("Verified", data.verified, `bad or duplicate: ${data.problematic}`));
-  cards.appendChild(countCard("Unverified", data.unverified, "awaiting a verdict"));
-  for (const q of QUALITIES) {
-    cards.appendChild(countCard(QUALITY_LABELS[q] || q, data.by_quality[q] ?? 0,
-      QUALITY_DESC[q] || "verdict count"));
-  }
-  sec.appendChild(cards);
-
-  sec.appendChild(tableCaption("Verified boxes per class"));
-  const entries = Object.entries(data.per_class || {}).sort((a, b) => b[1] - a[1]);
-  if (!entries.length) {
-    sec.appendChild(h("div", "placeholder", "no verified annotations yet"));
-  } else {
-    const max = Math.max(...entries.map((e) => e[1]), 1);
-    const bars = h("div", "bars");
-    for (const [label, count] of entries) {
-      const row = h("div", "bar-row");
-      row.appendChild(h("span", null, label));
-      const track = h("div", "bar-track");
-      const fill = h("div", "bar-fill");
-      fill.style.width = (count / max * 100) + "%";
-      track.appendChild(fill);
-      row.appendChild(track);
-      row.appendChild(h("span", "bar-count", count));
-      bars.appendChild(row);
-    }
-    sec.appendChild(bars);
-  }
-
-  sec.appendChild(tableCaption("Verdict backlog"));
-  const samples = backlog.samples || [];
-  if (!samples.length) {
-    sec.appendChild(h("div", "placeholder", "no unverified samples awaiting a verdict"));
-  } else {
-    const table = h("table");
-    table.innerHTML = `
-      <thead><tr><th>id</th><th>camera</th><th>label</th><th>timestamp</th><th></th></tr></thead>
-      <tbody></tbody>`;
-    const tbody = table.querySelector("tbody");
-    samples.forEach((s, i) => {
-      const tr = h("tr");
-      const link = h("a", null, "verdict");
-      link.addEventListener("click", () => openLightbox(samples, i));
-      tr.appendChild(h("td", "mono", s.id.slice(0, 12)));
-      tr.appendChild(h("td", null, s.camera || "—"));
-      tr.appendChild(h("td", null, s.label || "—"));
-      tr.appendChild(h("td", null, fmtTs(s.timestamp)));
-      const td = h("td");
-      td.appendChild(link);
-      tr.appendChild(td);
-      tbody.appendChild(tr);
-    });
-    sec.appendChild(table);
-  }
-}
-
 const auditState = {
   status: "", label: "", offset: 0, limit: 100,
   labels: [], detailId: null, updatedAt: null, viewSamples: [],
 };
 
 const AUDIT_CHECKS = [
-  ["bbox_covers_object", "bbox covers object"],
+  ["label_agrees", "reader agrees with label"],
+  ["box_covers_object", "box covers object"],
 ];
 
 async function renderAudit(sec) {
@@ -915,8 +936,9 @@ async function renderAudit(sec) {
   sec.innerHTML = "";
   const s = data.stats || {};
   const updated = fmtTs(data.updated_at) || "—";
-  sec.appendChild(h("div", "status-line",
-    `audit root ${esc(data.root)} · pipeline v${num(data.pipeline_version, 0)} · updated ${updated}`));
+  let auditHeader = `audit root ${esc(data.root)} · pipeline v${num(data.pipeline_version, 0)} · updated ${updated}`;
+  if (hasRunning && runningJobType === "audit") auditHeader += " · audit running";
+  sec.appendChild(h("div", "status-line", auditHeader));
   if (!data.exists || !s.total) {
     sec.appendChild(h("div", "placeholder",
       "no audit output yet — run Audit from the Run pipeline panel on Overview, or `.venv/bin/frigate-learn audit run` to seed SAM + VLM reconciliation decisions"));
@@ -1196,11 +1218,12 @@ async function renderAuditDetail(sec, table, sampleId) {
   } else if (!det.has_vlm) {
     labelsWrap.appendChild(labelBadge("vlm", "not reached", ""));
   } else {
-    const vlmLabel = vlm.class_label || "";
-    labelsWrap.appendChild(labelBadge("vlm", vlmLabel ? vlmLabel : "no object", vlmLabel ? "ok" : "warn"));
+    const agree = vlm.agree || {};
+    const agreed = !!(agree.label_agrees && agree.box_covers_object);
+    labelsWrap.appendChild(labelBadge("vlm", agreed ? "agree" : "disagree", agreed ? "ok" : "warn"));
   }
   const pendingDec = !d.status || String(d.status) === "PENDING";
-  const agreeOk = !pendingDec && !failing.includes("class_mismatch");
+  const agreeOk = !pendingDec && failing.length === 0;
   labelsWrap.appendChild(labelBadge(
     "sam ❯ vlm",
     pendingDec ? "pending" : (agreeOk ? "agree" : "mismatch"),
@@ -1313,26 +1336,29 @@ async function renderAuditDetail(sec, table, sampleId) {
     checkBox.appendChild(h("div", "audit-error", "VLM error: " + det.vlm_error));
   } else if (!det.has_vlm) {
     checkBox.appendChild(h("div", "placeholder",
-      "VLM never reached — an earlier stage (SAM) failed, so no independent verdict exists"));
+      "reader never reached — an earlier stage (SAM) failed, so no independent verdict exists"));
   } else {
     const failing = d.failing_conditions || [];
-    const presentOk = !failing.includes("object_present");
-    const presentRow = h("div", "audit-check " + (presentOk ? "check-ok" : "check-fail"));
-    presentRow.appendChild(h("span", null, "object present" + (vlm.class_label ? " · VLM sees " + esc(vlm.class_label) : "")));
-    presentRow.appendChild(pillNode(presentOk ? "✓ pass" : "✗ fail", presentOk ? "pass" : "fail"));
+    const presenceBlock = (vlm.presence && typeof vlm.presence === "object") ? vlm.presence : null;
+    const noObj = failing.includes("object_present");
+    const presentRow = h("div", "audit-check " + (noObj ? "check-fail" : "check-ok"));
+    presentRow.appendChild(h("span", null,
+      presenceBlock
+        ? (presenceBlock.object_present
+            ? "stage 2 — object present, label disagreed"
+            : "stage 2 — NO object (confirmed false positive)")
+        : "stage 1 — object presence not contested"));
+    presentRow.appendChild(pillNode(noObj ? "✗ fail" : "✓ pass", noObj ? "fail" : "pass"));
     checkBox.appendChild(presentRow);
+    const agree = (vlm.agree && typeof vlm.agree === "object") ? vlm.agree : {};
     for (const [key, label] of AUDIT_CHECKS) {
-      const val = vlm[key];
+      if (agree[key] === undefined) continue;
+      const val = agree[key];
       const row = h("div", "audit-check " + (val ? "check-ok" : "check-fail"));
       row.appendChild(h("span", null, label));
       row.appendChild(pillNode(val ? "✓ pass" : "✗ fail", val ? "pass" : "fail"));
       checkBox.appendChild(row);
     }
-    const agreeOk = !failing.includes("class_mismatch");
-    const agreeRow = h("div", "audit-check " + (agreeOk ? "check-ok" : "check-fail"));
-    agreeRow.appendChild(h("span", null, "SAM + VLM class agree (independent)"));
-    agreeRow.appendChild(pillNode(agreeOk ? "✓ pass" : "✗ fail", agreeOk ? "pass" : "fail"));
-    checkBox.appendChild(agreeRow);
   }
   const decisionBox = renderKvSection("Decision", [
     ["verdict", d.status || "—"],
@@ -1373,12 +1399,12 @@ async function renderDatasets(sec) {
   sec.appendChild(tableCaption("Dataset versions"));
   if (!versions.length) {
     sec.appendChild(h("div", "placeholder",
-      "no dataset versions built yet — run collect → verify → build from the Overview pipeline controls"));
+      "no dataset versions built yet — run collect → build from the Overview pipeline controls"));
   } else {
     const table = h("table");
     table.innerHTML = `
       <thead><tr><th>version</th><th>built at</th><th>written</th><th>total</th>
-      <th>verified</th><th>skipped class</th><th>train</th><th>val</th></tr></thead>
+      <th>verified</th><th>hard neg</th><th>skipped class</th><th>train</th><th>val</th></tr></thead>
       <tbody></tbody>`;
     const tbody = table.querySelector("tbody");
     for (const v of versions) {
@@ -1396,6 +1422,7 @@ async function renderDatasets(sec) {
         <td>${esc(num(v.images_written, 0))}</td>
         <td>${esc(num(v.total, 0))}</td>
         <td>${esc(num(v.verified, 0))}</td>
+        <td>${esc(num(v.hard_negatives, 0))}</td>
         <td>${esc(num(v.skipped_class, 0))}</td>
         <td>${esc(num(split.train, 0))}</td>
         <td>${esc(num(split.val, 0))}</td>`;
@@ -1524,8 +1551,17 @@ async function renderTrainingDetail(sec, run) {
 }
 
 const triageState = {
-  quality: "", status: "", camera: "", verified: false,
-  samples: [], statuses: new Set(), cameras: [], seeded: false, list: [], idx: 0,
+  status: "", camera: "", verified: false, source: "",
+  samples: [], statuses: new Set(), cameras: [], sources: [], seeded: false,
+  list: [], idx: 0,
+};
+
+const SOURCE_LABELS = {
+  background: "mined background (negative)",
+  frigate_fp: "Frigate false-positive event (negative)",
+  background_negative: "background negative (dataset)",
+  frigate: "Frigate detection",
+  discover: "discovered motion window",
 };
 
 async function renderTriage(sec) {
@@ -1537,17 +1573,21 @@ async function renderTriage(sec) {
       for (const s of seed.samples || []) {
         if (s.status) triageState.statuses.add(s.status);
       }
+      const src = await api("/api/samples/sources");
+      triageState.sources = (src.sources || []).filter((s) => s.source);
       triageState.seeded = true;
     } catch (e) {}
   }
   sec.innerHTML = "";
   const bar = h("div", "filter-bar");
-  bar.appendChild(filterSelect("Verdict", QUALITIES, triageState.quality,
-    (v) => { triageState.quality = v; loadTriageGrid(); }, QUALITY_LABELS));
   bar.appendChild(filterSelect("Status", [...triageState.statuses].sort(), triageState.status,
     (v) => { triageState.status = v; loadTriageGrid(); }));
   bar.appendChild(filterSelect("Camera", triageState.cameras.slice().sort(), triageState.camera,
     (v) => { triageState.camera = v; loadTriageGrid(); }));
+  bar.appendChild(filterSelect("Source", triageState.sources.map((s) => s.source).sort(),
+    triageState.source,
+    (v) => { triageState.source = v; loadTriageGrid(); },
+    (v) => v ? `${SOURCE_LABELS[v] || v} (${(triageState.sources.find((s) => s.source === v) || {}).count})` : "All"));
   const vbox = h("label", null);
   const vcheck = document.createElement("input");
   vcheck.type = "checkbox";
@@ -1561,7 +1601,7 @@ async function renderTriage(sec) {
   bar.appendChild(vbox);
   sec.appendChild(bar);
   sec.appendChild(h("div", "status-line",
-    "click a thumbnail to open the lightbox — set a verdict, or navigate with ←/→ and close with Esc"));
+    "click a thumbnail to open the lightbox — navigate with ←/→ and close with Esc"));
   triageState.grid = h("div", "thumb-grid");
   sec.appendChild(triageState.grid);
   await loadTriageGrid();
@@ -1589,10 +1629,10 @@ function filterSelect(label, options, current, onChange, display) {
 
 function samplesQuery() {
   const p = new URLSearchParams();
-  if (triageState.quality) p.set("quality", triageState.quality);
   if (triageState.status) p.set("status", triageState.status);
   if (triageState.camera) p.set("camera", triageState.camera);
   if (triageState.verified) p.set("verified", 1);
+  if (triageState.source) p.set("source", triageState.source);
   p.set("limit", 200);
   return "/api/samples?" + p.toString();
 }
@@ -1628,12 +1668,13 @@ async function loadTriageGrid() {
         thumb.appendChild(b);
       }
       const meta = h("div", "meta");
+      if (s.source && s.source !== "frigate") {
+        const sb = h("span", "badge-source", SOURCE_LABELS[s.source] || s.source);
+        meta.appendChild(sb);
+      }
       meta.appendChild(document.createTextNode(
         `${s.camera || "—"} · ${s.label || "—"} · ${num(s.score, 2)} · `));
       meta.appendChild(document.createTextNode(fmtTs(s.timestamp)));
-      meta.appendChild(document.createTextNode(" "));
-      meta.appendChild(pillNode(s.quality || "unset", s.quality,
-        s.quality ? QUALITY_DESC[s.quality] : "no verdict yet"));
       thumb.appendChild(meta);
       thumb.addEventListener("click", () => openLightbox(triageState.samples, i));
       triageState.grid.appendChild(thumb);
@@ -1679,33 +1720,6 @@ async function renderLightbox() {
   meta.appendChild(h("span", null, item.camera || "—"));
   meta.appendChild(h("span", null, item.label || "—"));
   meta.appendChild(h("span", null, fmtTs(item.timestamp)));
-  meta.appendChild(pillNode(item.quality || "unset", item.quality,
-    item.quality ? QUALITY_DESC[item.quality] : "no verdict yet"));
-
-  const qbar = h("div", "lightbox-qual");
-  for (const q of QUALITIES) {
-    const btn = h("button", null, QUALITY_LABELS[q] || q);
-    btn.title = QUALITY_DESC[q] || q;
-    btn.dataset.quality = q;
-    btn.dataset.action = "quality";
-    btn.addEventListener("click", async () => {
-      btn.disabled = true;
-      try {
-        await api(`/api/samples/${encodeURIComponent(item.id)}/quality`, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ quality: q }),
-        });
-        views.quality.stale = true;
-        await openLightbox(triageState.list, triageState.idx);
-        loadTriageGrid();
-      } catch (e) {
-        btn.disabled = false;
-        qbar.appendChild(h("span", "status-line", e.message));
-      }
-    });
-    qbar.appendChild(btn);
-  }
 
   const nav = h("div", "lightbox-qual");
   const prev = h("button", null, "← prev");
@@ -1726,17 +1740,11 @@ async function renderLightbox() {
 
   panel.appendChild(stage);
   panel.appendChild(meta);
-  panel.appendChild(qbar);
   panel.appendChild(nav);
 
   try {
     const detail = await api("/api/samples/" + encodeURIComponent(item.id));
     drawBoxes(overlay, detail);
-    const first = panel.querySelector(".lightbox-meta .pill");
-    if (first) first.remove();
-    panel.querySelector(".lightbox-meta").appendChild(
-      pillNode(detail.sample.quality || "unset", detail.sample.quality,
-        detail.sample.quality ? QUALITY_DESC[detail.sample.quality] : "no verdict yet"));
   } catch (e) {
     stage.appendChild(h("div", "placeholder lb-note", e.message));
   }
@@ -1822,6 +1830,11 @@ document.addEventListener("keydown", (e) => {
 
 let hasRunning = false;
 let jobPolling = false;
+let runningJobType = null;
+let liveAuditStats = null;
+let autoOpenedJobId = null;
+let lastRunningId = null;
+let drawerDismissed = false;
 
 function renderBanner(runningJob) {
   const banner = $("#job-banner");
@@ -1838,6 +1851,11 @@ function renderBanner(runningJob) {
   body.appendChild(h("span", "spinner"));
   body.appendChild(h("span", null,
     `job ${runningJob.id.slice(0, 8)} · ${jobKindLabel(runningJob.type).toLowerCase()} running — click for live log`));
+  if (runningJob.type === "audit" && liveAuditStats && liveAuditStats.total) {
+    const s = liveAuditStats;
+    body.appendChild(h("span", "banner-progress",
+      `${num(s.total, 0)} decided · ${num(s.accepted, 0)} accepted · ${num(s.dropped, 0)} dropped · ${num(s.pending, 0)} pending`));
+  }
   banner.appendChild(body);
   banner.onclick = () => openJobDrawer(runningJob.id);
   document.documentElement.style.setProperty("--banner-h", banner.offsetHeight + "px");
@@ -1852,11 +1870,37 @@ async function pollJobs() {
     const running = !!runningJob;
     const becameIdle = hasRunning && !running;
     hasRunning = running;
+    runningJobType = runningJob ? runningJob.type : null;
+    if (runningJob) {
+      if (lastRunningId !== runningJob.id) {
+        lastRunningId = runningJob.id;
+        autoOpenedJobId = null;
+        drawerDismissed = false;
+      }
+      if (runningJob.type === "audit") {
+        try {
+          const probe = await api("/api/audit?limit=1");
+          liveAuditStats = probe && probe.stats ? probe.stats : liveAuditStats;
+          if (currentView === "audit" && views.audit.loaded && probe.updated_at !== auditState.updatedAt) {
+            render("audit");
+          }
+        } catch (e) {}
+      } else {
+        liveAuditStats = null;
+      }
+      if (!drawerJobId && !drawerDismissed && runningJob.id !== autoOpenedJobId) {
+        autoOpenedJobId = runningJob.id;
+        openJobDrawer(runningJob.id);
+      }
+    } else {
+      lastRunningId = null;
+      liveAuditStats = null;
+    }
     renderBanner(runningJob);
     if (running && currentView === "overview" && views.overview.loaded) {
       render("overview");
     }
-    if (currentView === "audit" && views.audit.loaded) {
+    if (!running && currentView === "audit" && views.audit.loaded) {
       try {
         const probe = await api("/api/audit?limit=1");
         if (probe.updated_at !== auditState.updatedAt) render("audit");
@@ -1864,7 +1908,6 @@ async function pollJobs() {
     }
     if (becameIdle) {
       views.benchmark.stale = true;
-      views.quality.stale = true;
       views.audit.stale = true;
       views.datasets.stale = true;
       if (drawerJobId) renderJobDrawer(drawerJobId);

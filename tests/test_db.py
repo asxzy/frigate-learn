@@ -33,15 +33,27 @@ def test_migrations_idempotent(db):
 
 def test_applied_and_pending(db):
     applied = db.applied_migrations()
-    assert len(applied) == 5
+    assert len(applied) == 6
     assert applied == [
         "0001_initial.sql",
         "0002_multiframe_phash.sql",
         "0003_review_sync.sql",
         "0004_multi_object.sql",
         "0005_drop_review.sql",
+        "0006_drop_quality.sql",
     ]
-    assert db.schema_version() == 5
+    assert db.schema_version() == 6
+
+
+def test_0006_drops_quality_column(db):
+    from sqlalchemy import text
+
+    with db.engine.connect() as conn:
+        cols = {
+            row[1]
+            for row in conn.execute(text("PRAGMA table_info(samples)"))
+        }
+    assert "quality" not in cols
 
 
 def test_0004_adds_annotation_event_id(db):

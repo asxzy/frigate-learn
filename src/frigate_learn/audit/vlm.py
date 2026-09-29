@@ -1,21 +1,33 @@
 """VLM visual inspection module.
 
-Uses an oMLX-hosted VLM (OpenAI-compatible chat completions API) to make an
-independent reading of each Frigate crop. The VLM is a blind verifier: it is
-never told the expected class, SAM's guess, or any label. It only sees the
-crop with the detector box drawn on it and reports its own judgement:
+Uses an oMLX-hosted VLM (OpenAI-compatible chat completions API) as one of
+the two independent auditors of each Frigate crop (the other is the SAM
+teacher). The reader answers *verification* questions, never free-form
+label identification:
 
-VLM schema (strict):
-  {
-    "bbox_covers_object": bool,
-    "class_label": "person"
-  }
+Stage 1 (agree): the crop is shown with the Frigate box drawn on it and the
+  question names the Frigate label: does the box contain an object of that
+  class and does it tightly cover it? The strict verdict is:
 
-``class_label`` is the VLM's own label for the object, or ``""`` when there
-is no object in the crop. Any missing field, wrong type, or malformed JSON
-=> DROP (rejected). Agreement between the independent SAM and VLM readings,
-and mask/box alignment against the Frigate bbox, are computed later by the
-decision engine — never by the model.
+  VLM stage-1 schema (strict):
+    {
+      "label_agrees": bool,
+      "box_covers_object": bool
+    }
+
+Stage 2 (presence): asked only when the stage-1 auditors do not all agree.
+  No label is named; the reader only says whether any object is present:
+
+  VLM stage-2 schema (strict):
+    {
+      "object_present": bool
+    }
+
+Any missing field, wrong type, or malformed JSON => DROP (rejected). The
+decision engine combines the SAM and VLM readings — never the model.
+Naming the label in stage 1 is deliberate: the guard against a lazy
+reader is that a KEEP now requires *two* independent agreements (SAM
+grounding + VLM) and an empty crop still fails the label-free stage 2.
 """
 
 from __future__ import annotations
@@ -32,12 +44,14 @@ from typing import Any, Protocol
 import httpx
 from PIL import Image
 
-from .types import VlmResult
+from .types import PresenceVerdict, VlmResult
 
 VLM_REQUIRED_KEYS = frozenset({
-    "bbox_covers_object",
-    "class_label",
+    "label_agrees",
+    "box_covers_object",
 })
+
+PRESENCE_REQUIRED_KEYS = frozenset({"object_present"})
 
 
 class VlmResultError(Exception):
@@ -48,23 +62,38 @@ class VlmTransportError(VlmResultError):
     """The VLM *service* failed (network/HTTP); the sample must be retried."""
 
 
-_SYSTEM_PROMPT = """You are a strict, unbiased visual inspection assistant.
+_AGREE_SYSTEM_PROMPT = """You are a strict, unbiased visual inspection assistant.
 You are auditing one object-detection crop from a camera.
 The image shows the crop with a single GREEN rectangle marking the detector's box.
 
-You are NOT told which class the detector predicted. Judge the image on its own.
+The detector claims the box contains one object of a reported class.
 
 Answer TWO questions about this crop:
-  bbox_covers_object: Does the green rectangle actually cover the object?
-      true = the box contains the object, tightly enough that the whole object
-             is inside it and the box is not mostly empty background.
+  label_agrees: Does the green rectangle contain an object of the reported class?
+      true = the box contains an object of exactly that class.
+      false = the box contains a different kind of object, or no object.
+  box_covers_object: Does the green rectangle tightly cover the object?
+      true = the whole object is inside the box and the box is not mostly
+             empty background.
       false = the box is misplaced, mostly empty, or truncates the object.
-  class_label: What is the object in the crop? Give a single noun label
-      (e.g. person, car, bird, bicycle, motorcycle, cat, dog, suitcase).
-      If there is NO object (only background, shadow, or noise), use "" .
 
 Return ONLY a JSON object with exactly these two keys:
-{"bbox_covers_object": bool, "class_label": str}
+{"label_agrees": bool, "box_covers_object": bool}
+No explanation, no markdown, no extra text.
+"""
+
+_PRESENCE_SYSTEM_PROMPT = """You are a strict, unbiased visual inspection assistant.
+You are auditing one object-detection crop from a camera.
+The image shows the crop with a single GREEN rectangle marking the detector's box.
+
+Answer ONE question about this crop:
+  object_present: Is ANY object present inside the green rectangle?
+      true = at least one real object (person, animal, vehicle, item, ...)
+             is inside the box.
+      false = the box contains only background, shadow, or noise.
+
+Return ONLY a JSON object with exactly one key:
+{"object_present": bool}
 No explanation, no markdown, no extra text.
 """
 
@@ -81,15 +110,16 @@ class OmlixReconcilerSettings:
 
 
 class VisualReconciler(Protocol):
-    """Minimal interface for the VLM inspection step."""
+    """Minimal interface for the blind-reader inspection step."""
 
     vlm_key: str
 
-    def reconcile(
-        self,
-        image_path: str | Path,
-        class_options: list[str] | None = None,
-    ) -> VlmResult:
+    def agree(self, image_path: str | Path, label: str) -> VlmResult:
+        """Stage 1: does the box contain an object of ``label`` (and cover it)?"""
+        ...
+
+    def presence(self, image_path: str | Path) -> PresenceVerdict:
+        """Stage 2: is any object present in the box (label-free)?"""
         ...
 
 
@@ -107,32 +137,47 @@ def _image_to_data_url(image_path: str | Path, max_size: int = 1024) -> str:
 
 
 def parse_vlm_result(raw: dict[str, Any]) -> VlmResult:
-    """Strict parser: both required fields must be present with right types.
+    """Strict stage-1 parser: both fields must be present with right types.
 
-    ``bbox_covers_object`` must be bool; ``class_label`` must be str (possibly
-    empty when no object is present). Raises :class:`VlmResultError` on any
-    missing field, wrong type, or malformed structure. Nothing is inferred.
+    ``label_agrees`` and ``box_covers_object`` must be bool. Raises
+    :class:`VlmResultError` on any missing field, wrong type, or malformed
+    structure. Nothing is inferred.
     """
     if not isinstance(raw, dict):
         raise VlmResultError(f"expected JSON object, got {type(raw).__name__}")
     missing = VLM_REQUIRED_KEYS - raw.keys()
     if missing:
         raise VlmResultError(f"missing required fields: {sorted(missing)}")
-    covers = raw["bbox_covers_object"]
+    agrees = raw["label_agrees"]
+    if not isinstance(agrees, bool):
+        raise VlmResultError(
+            f"field 'label_agrees' must be bool, got {type(agrees).__name__}"
+        )
+    covers = raw["box_covers_object"]
     if not isinstance(covers, bool):
         raise VlmResultError(
-            f"field 'bbox_covers_object' must be bool, got {type(covers).__name__}"
-        )
-    label = raw["class_label"]
-    if not isinstance(label, str):
-        raise VlmResultError(
-            f"field 'class_label' must be str, got {type(label).__name__}"
+            f"field 'box_covers_object' must be bool, got {type(covers).__name__}"
         )
     return VlmResult(
-        bbox_covers_object=covers,
-        class_label=label.strip(),
+        label_agrees=agrees,
+        box_covers_object=covers,
         raw=raw,
     )
+
+
+def parse_presence_result(raw: dict[str, Any]) -> PresenceVerdict:
+    """Strict stage-2 parser: ``object_present`` must be a bool."""
+    if not isinstance(raw, dict):
+        raise VlmResultError(f"expected JSON object, got {type(raw).__name__}")
+    missing = PRESENCE_REQUIRED_KEYS - raw.keys()
+    if missing:
+        raise VlmResultError(f"missing required fields: {sorted(missing)}")
+    present = raw["object_present"]
+    if not isinstance(present, bool):
+        raise VlmResultError(
+            f"field 'object_present' must be bool, got {type(present).__name__}"
+        )
+    return PresenceVerdict(object_present=present, raw=raw)
 
 
 def _extract_json_from_response(text: str) -> dict[str, Any]:
@@ -195,30 +240,22 @@ class OmlixReconciler:
         except Exception as exc:
             q.put(("err", exc))
 
-    def reconcile(
+    def _request(
         self,
         image_path: str | Path,
-        class_options: list[str] | None = None,
-    ) -> VlmResult:
-        """Inspect one object crop via the VLM; returns the independent verdict.
+        text: str,
+        system_prompt: str,
+    ) -> dict[str, Any]:
+        """One reader question against the endpoint; returns the parsed JSON.
 
-        ``class_options`` narrows the label vocabulary the model may answer
-        with; it is a hint, never the expected class. Raises
-        :class:`VlmResultError` on transport or schema failure.
+        Raises :class:`VlmTransportError` when the service fails after
+        retries, and :class:`VlmResultError` for a malformed payload.
         """
         data_url = _image_to_data_url(image_path)
-        if class_options:
-            vocab = ", ".join(class_options)
-            prompt = (
-                "Allowed labels: " + vocab
-                + " . Use one of these, or \"\" if no object is present."
-            )
-        else:
-            prompt = "Label the object with a single noun, or \"\" if absent."
         messages = [
-            {"role": "system", "content": _SYSTEM_PROMPT},
+            {"role": "system", "content": system_prompt},
             {"role": "user", "content": [
-                {"type": "text", "text": prompt},
+                {"type": "text", "text": text},
                 {"type": "image_url", "image_url": {"url": data_url}},
             ]},
         ]
@@ -255,8 +292,7 @@ class OmlixReconciler:
                 resp.raise_for_status()
                 body = resp.json()
                 text = body["choices"][0]["message"]["content"]
-                raw = _extract_json_from_response(text)
-                return parse_vlm_result(raw)
+                return _extract_json_from_response(text)
             except httpx.HTTPError as exc:
                 last_err = exc
                 continue
@@ -267,6 +303,19 @@ class OmlixReconciler:
         raise VlmTransportError(
             f"VLM transport failed after {1 + self.settings.max_retries} attempts: {last_err}"
         )
+
+    def agree(
+        self,
+        image_path: str | Path,
+        label: str,
+    ) -> VlmResult:
+        """Stage-1 verification: does the box contain an object of ``label``?"""
+        text = "Reported class of the object inside the green rectangle: " + str(label) + "."
+        return parse_vlm_result(self._request(image_path, text, _AGREE_SYSTEM_PROMPT))
+
+    def presence(self, image_path: str | Path) -> PresenceVerdict:
+        """Stage-2 label-free check: is any object present in the box?"""
+        return parse_presence_result(self._request(image_path, "", _PRESENCE_SYSTEM_PROMPT))
 
     def close(self) -> None:
         if self._client is not None:
@@ -305,5 +354,6 @@ __all__ = [
     "VlmResultError",
     "VlmTransportError",
     "build_reconciler",
+    "parse_presence_result",
     "parse_vlm_result",
 ]

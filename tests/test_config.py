@@ -23,8 +23,10 @@ def test_defaults():
     assert cfg.evaluation.golden_dataset == "golden-v001"
     assert len(cfg.classes) >= 8
     assert "person" in cfg.classes
-    assert cfg.collection.region_crop is False
+    assert cfg.collection.region_crop is True
     assert cfg.collection.region_crop_height is None
+    assert cfg.audit.decider.enabled is False
+    assert cfg.audit.decider.model == "Mapika/decider-2b-vision"
     assert cfg.deployment.max_fp_rate_delta == 0.05
     assert cfg.training.label_space == "coco80"
 
@@ -57,6 +59,36 @@ def test_collection_region_crop_settings():
     assert cfg.collection.region_crop_height == 512
     assert cfg.data.root == "var"
     assert cfg.base_dir == Path("/tmp/x").resolve()
+
+
+def test_dataset_hard_negatives_default_and_override():
+    cfg = build_config({"classes": ["person"]}, base_dir=Path("/tmp/x"))
+    assert cfg.dataset.audited_only is True
+    assert cfg.dataset.hard_negatives is True
+    raw = {
+        "classes": ["person"],
+        "dataset": {"audited_only": False, "hard_negatives": False},
+    }
+    cfg = build_config(raw, base_dir=Path("/tmp/x"))
+    assert cfg.dataset.audited_only is False
+    assert cfg.dataset.hard_negatives is False
+
+
+def test_audit_decider_settings_mapped_from_models_section():
+    raw = {
+        "classes": ["person"],
+        "audit": {
+            "models": {
+                "decider": {"enabled": True, "model": "x/y", "max_side": 640},
+            }
+        },
+        "data": {"root": "var"},
+    }
+    cfg = build_config(raw, base_dir=Path("/tmp/x"))
+    assert cfg.audit.decider.enabled is True
+    assert cfg.audit.decider.model == "x/y"
+    assert cfg.audit.decider.max_side == 640
+    assert cfg.audit.vlm.model == ""  # untouched defaults survive
 
 
 def test_resolve_keeps_consumer_suffixes():
@@ -238,3 +270,46 @@ def test_build_config_rejects_unknown_sam_backend():
             base_dir=Path("/tmp/x"),
         )
 
+
+
+def test_background_defaults_match_the_documented_pipeline():
+    from frigate_learn.config import AppConfig
+
+    cfg = AppConfig(base_dir=Path("/tmp/fl"))
+    assert cfg.collection.background.enabled is False  # opt-in, see config.example.yaml
+    assert cfg.collection.background.dedup == "exact"
+    assert cfg.dataset.background_negatives is True
+    assert 0 < cfg.dataset.background_ratio <= 1
+    assert cfg.evaluation.confidence < 0.5
+    assert cfg.evaluation.background_conf_floor < cfg.evaluation.confidence
+    assert cfg.deployment.max_background_fp_per_image is None
+    assert cfg.deployment.background_fp_by_class == {}
+
+
+def test_background_dirs_live_under_data(tmp_path):
+    from frigate_learn.config import AppConfig
+
+    cfg = AppConfig(base_dir=tmp_path)
+    cfg.data.root = "data"
+    assert cfg.background_dir() == tmp_path / "data" / "background"
+    assert cfg.background_set_dir() is None  # not configured -> not measured
+    cfg.evaluation.background_set = "background"
+    assert cfg.background_set_dir() == cfg.background_dir()
+
+
+def test_example_config_parses():
+    from frigate_learn.config import load_config
+
+    cfg = load_config(Path(__file__).resolve().parents[1] / "config.example.yaml")
+    assert cfg.training.augment == {}
+    assert cfg.dataset.background_negatives is True
+
+
+def test_live_config_background_block():
+    from frigate_learn.config import load_config
+
+    root = Path(__file__).resolve().parents[1]
+    cfg = load_config(root / "config.yaml")
+    assert cfg.collection.background.enabled is True
+    assert "collect-background" in cfg.automation.enable
+    assert cfg.deployment.max_background_fp_per_image is not None

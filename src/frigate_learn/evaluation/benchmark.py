@@ -207,6 +207,28 @@ def latest_trained_run(config) -> tuple[str, Path] | None:
     return None if best_entry is None else (best_entry[0], best_entry[1])
 
 
+def weights_for(name: str, config) -> Path:
+    """Weights for a benchmark name: a static candidate, or a trained run.
+
+    A trained run (``<model>-<version>``) is not in the candidate registry, and
+    the run you just trained is precisely the one whose background hits you want
+    to see, so every benchmark path resolves names through here.
+    """
+    from ..training.candidates import resolve as resolve_candidate
+
+    try:
+        return Path(resolve_candidate(name).weights)
+    except KeyError:
+        trained = latest_trained_run(config)
+        if trained is not None and trained[0] == name:
+            return trained[1]
+        available = trained[0] if trained else None
+        raise KeyError(
+            f"unknown candidate {name!r}"
+            + (f"; latest trained run is {available!r}" if available else "")
+        ) from None
+
+
 # --- Pareto frontier -------------------------------------------------------
 
 

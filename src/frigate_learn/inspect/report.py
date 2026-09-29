@@ -2,9 +2,7 @@
 
 ``collect_records`` gathers sample metadata from SQLite; ``render_html_report``
 writes a self-contained ``index.html`` plus small thumbnails, grouped by camera
-then day, with the current quality verdict shown and machine-readable triage
-instructions printed (triage itself is a separate CLI command that writes back
-to ``samples.quality``).
+then day, with each sample's stored label and status shown.
 """
 
 from __future__ import annotations
@@ -31,7 +29,6 @@ class SampleRecord:
     label: str | None
     score: float | None
     image_path: str | None
-    quality: str | None
     status: str
     verified: int
 
@@ -54,7 +51,6 @@ def collect_records(
     cameras: list[str] | None = None,
     days: int | None = None,
     labels: list[str] | None = None,
-    quality: str | None = None,
 ) -> list[SampleRecord]:
     """Query samples for the report, newest first."""
     from_ts: float | None = None
@@ -70,8 +66,6 @@ def collect_records(
             .filter(Annotation.label.in_(labels))
         )
         query = query.filter(Sample.id.in_(with_label))
-    if quality is not None:
-        query = query.filter(Sample.quality == quality)
     if from_ts is not None:
         query = query.filter(Sample.timestamp >= from_ts)
 
@@ -85,7 +79,6 @@ def collect_records(
                 label=s.frigate_label,
                 score=s.frigate_score,
                 image_path=s.image_path,
-                quality=s.quality,
                 status=s.status,
                 verified=s.verified,
             )
@@ -145,7 +138,6 @@ def render_html_report(
             snippets.append('<div class="grid">')
             for rec in day_records:
                 thumb = _thumb(rec, out_dir)
-                tag = html.escape(rec.quality or "unset")
                 time_s = html.escape(
                     datetime.fromtimestamp(rec.timestamp, tz=timezone.utc).strftime("%H:%M:%S")
                 )
@@ -157,7 +149,7 @@ def render_html_report(
                         f"<figcaption>"
                         f"{rec.sample_id[:8]} · {html.escape(rec.label or '?')} "
                         f"({score_s}) · {time_s}<br>"
-                    f"<span class='q {tag}'>q={tag}</span> · status={rec.status}"
+                    f"status={rec.status}"
                     f"</figcaption>"
                     "</figure>"
                 )
@@ -171,9 +163,6 @@ def render_html_report(
         "figure{margin:0;padding:.4rem;border:1px solid #eee;border-radius:6px}"
         "img{width:100%;height:130px;object-fit:cover;border-radius:4px}"
         "figcaption{font-size:12px;color:#555;margin-top:.3rem}"
-        ".q{padding:1px 5px;border-radius:3px;background:#eee}"
-        ".q.useful{background:#b7efcd}.q.bad{background:#f2b6b6}"
-        ".q.duplicate{background:#ffe6a7}.q.ignore{background:#ccc}"
     )
     summary = ReportSummary(total=len(records), cameras=sorted(set(r.camera for r in records)))
     body = (

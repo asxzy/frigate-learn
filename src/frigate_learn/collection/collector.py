@@ -28,6 +28,7 @@ from sqlalchemy.exc import IntegrityError
 from ..config import AppConfig
 from ..db import Database
 from ..frigate.client import FrigateAPIError, FrigateClient
+from ..frigate.region import region_crop_geometry
 from ..frigate.reviews import extract_event_ids
 from ..logutil import debug, error, info, warning
 from ..models import Annotation, CollectionFailure, Job, Sample, utcnow
@@ -51,6 +52,7 @@ class CollectSummary:
     failures: int = 0
     skipped_no_box: int = 0   # events skipped in crop mode for a degenerate box
     new_annotations: int = 0
+    false_positive_samples: int = 0   # events Frigate/operator marked as false positives
     job_id: str | None = None
     range_from: float | None = None
     range_to: float | None = None
@@ -70,6 +72,7 @@ class EventOutcome:
     skipped: int = 0     # frames dropped as near-duplicates
     annotations: int = 0 # annotation rows inserted for this event
     merged: int = 0      # extra annotations merged into existing samples
+    false_positives: int = 0  # samples stored from operator-marked FP events
     error: str | None = None
 
 
@@ -84,6 +87,7 @@ class Collector:
             max_retries=config.frigate.max_retries,
             retry_backoff=config.frigate.retry_backoff,
         )
+        self._frame_sizes: dict[str, tuple[int, int]] | None = None
 
     # --- public -----------------------------------------------------------
 
@@ -194,8 +198,8 @@ class Collector:
 
         With ``refresh=True``, already-stored events are *not* pruned: their
         existing samples/annotations/image files are deleted and they are
-        re-collected under the current collection settings (e.g. upgrading a
-        crop-era pool to full-frame snapshots).
+        re-collected under the current collection settings (e.g. converting a
+        legacy full-frame pool to region crops).
         """
         existing: set[str] = set()
         with self.db.session() as session:
@@ -290,6 +294,7 @@ class Collector:
                     summary.new_samples += outcome.stored
                     summary.new_annotations += outcome.annotations
                     summary.merged_events += outcome.merged
+                    summary.false_positive_samples += outcome.false_positives
                 elif outcome.status == "merged":
                     summary.merged_events += outcome.merged
                 elif outcome.status == "skip":
@@ -323,6 +328,14 @@ class Collector:
             min_gap=samp.min_seconds_between_samples,
         )
         return [t if t != event.start_time else None for t in times]
+
+    def _camera_frame_size(self, camera: str) -> tuple[int, int] | None:
+        if self._frame_sizes is None:
+            try:
+                self._frame_sizes = self.client.get_camera_frame_sizes()
+            except Exception:
+                self._frame_sizes = {}
+        return self._frame_sizes.get(camera)
 
     @staticmethod
     def _has_sane_box(box) -> bool:
@@ -433,6 +446,7 @@ class Collector:
             skipped = 0
             annotations = 0
             merged = 0
+            false_positives = 0
             for frame_index, frame_ts in enumerate(self._frame_times(event)):
                 sample_id = str(uuid.uuid4())
                 image_path = self._image_path(event.camera, event.start_time, sample_id)
@@ -475,6 +489,19 @@ class Collector:
                         debug("phash failed", event_id=event.id, error=str(exc))
 
                 box = event.box
+                if crop and box is not None:
+                    size = self._camera_frame_size(event.camera)
+                    if size is None:
+                        return EventOutcome(status="fail", error="no camera frame size")
+                    converted = region_crop_geometry(size[0], size[1], box, crop_height)
+                    if converted is None:
+                        return EventOutcome(status="skip")
+                    box = converted[2]
+                # An event the operator marked as a false positive in Frigate is
+                # a region crop that *looked* like the class and is not: an
+                # exact-domain negative, kept with its metadata so the audit and
+                # the gallery still show what the detector called.
+                false_positive = bool(getattr(event, "false_positive", False))
                 sample = Sample(
                     id=sample_id,
                     camera=event.camera,
@@ -485,7 +512,7 @@ class Collector:
                     debug_image_path=str(debug_path) if debug_path else None,
                     image_hash=image_hash,
                     perceptual_hash=phash,
-                    source="frigate",
+                    source="frigate_fp" if false_positive else "frigate",
                     frigate_label=event.label,
                     frigate_score=event.score if event.score is not None else event.top_score,
                     frigate_x1=box[0] if box else None,
@@ -497,7 +524,7 @@ class Collector:
                 with self.db.session() as session:
                     session.add(sample)
                     session.flush()  # persist the sample before its FK-dependent annotation
-                    if not crop:
+                    if not crop and not false_positive:
                         session.add(
                             Annotation(
                                 id=str(uuid.uuid4()),
@@ -523,12 +550,16 @@ class Collector:
                     sample_id=sample_id,
                     label=event.label,
                     crop=crop,
+                    false_positive=false_positive,
                 )
                 stored += 1
+                if false_positive:
+                    false_positives += 1
 
             if stored:
                 return EventOutcome(status="ok", stored=stored, skipped=skipped,
-                                    annotations=annotations, merged=merged)
+                                    annotations=annotations, merged=merged,
+                                    false_positives=false_positives)
             if merged:
                 return EventOutcome(status="merged", skipped=skipped,
                                     annotations=annotations, merged=merged)
@@ -594,6 +625,7 @@ class Collector:
                 "reviews_found": summary.reviews_found,
                 "events_found": summary.events_found,
                 "new_samples": summary.new_samples,
+                "false_positive_samples": summary.false_positive_samples,
                 "duplicates": summary.duplicate_samples,
                 "failures": summary.failures,
                 "skipped_no_box": summary.skipped_no_box,

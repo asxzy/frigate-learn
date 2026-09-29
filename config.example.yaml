@@ -48,6 +48,37 @@ collection:
   # collection. region_crop_height falls back to training.image_size when null.
   region_crop: true
   region_crop_height: null
+  # Background mining (off by default). Mines object-free, detector-shaped
+  # tiles out of existing event frames and writes them to data/background for
+  # `frigate-learn benchmark --background` to score and the gate to limit. Needs
+  # region_crop: true — the tiles use the stored crops' side, so the training
+  # domain matches. Without it a camera whose plain background triggers a
+  # confident class keeps producing that class out of nowhere.
+  background:
+    enabled: false
+    cameras: []                # [] = every camera the events come from
+    days: 3                    # look-back window for frames to tile
+    classes: []                # events of these labels provide frames; [] = all
+    side: null                 # tile side px; null = median stored crop side
+    stride_ratio: 0.25         # tile stride as a fraction of the side (capped at 160px)
+    max_per_frame: 4           # tiles kept per frame
+    max_per_camera: 200        # stored tiles per camera per run
+    ratio: 0.25                # cap on the fraction of a version's train
+                              # images that may be background negatives
+    dedup: "exact"             # "exact" (sha256) or "phash" (dhash, 0..64 bits)
+    verify_presence: false     # also ask the reader whether an event-frame tile
+                              # is empty (one model call per tile)
+    # Second frame source: the camera's recording at quiet moments. Event frames
+    # cannot cover a close-up camera whose detections span the frame — there is
+    # no empty region left to cut — and that is exactly where a plain background
+    # gets detected as an object. A camera with an event inside quiet_seconds is
+    # skipped, and every live tile is verified with the reader before it is kept.
+    snapshot: false
+    snapshot_seconds: 180.0    # how long to sample the live feed per run
+    snapshot_interval: 10.0    # seconds between samples
+    quiet_seconds: 90.0        # an event in this window means "not quiet"
+    snapshot_lag: 10.0         # recordings are written in segments, so ask for
+                              # a frame this far in the past
 
 sampling:
   # P3 - temporal sampling within an event. Off by default; when enabled,
@@ -57,30 +88,19 @@ sampling:
   max_samples_per_event: 3
   min_seconds_between_samples: 2
 
-# P4/P8 - VLM liason (openai-compatible chat completions endpoint).
-# base_url/api_key can come from the environment instead of this file.
-vlm:
-  enabled: false
-  provider: "openai"          # expects /v1/chat/completions with an image_url
-  model: "gpt-4o-mini"
-  base_url: "${VLM_BASE_URL:-https://api.openai.com/v1}"
-  api_key: "${VLM_API_KEY}"
-  batch_size: 4
-  temperature: 0.0
-  timeout_seconds: 120
-  # "{classes}" is interpolated with the configured class names.
-  system_prompt: >
-    You are a precise object-detection annotator. Return ONLY a JSON object of
-    the form {"objects": [{"label": <class>, "confidence": 0..1,
-    "bbox": [x1, y1, x2, y2]} ...]} with normalized coordinates in [0, 1].
-    Classes allowed: {classes}. Use an empty objects list if nothing is present.
-
 training:
   image_size: 320
   epochs: 50
-  model: "yolov8n"            # base weights for `frigate-learn train`
+  model: "yolov8s"            # small in-domain candidate; replace the large general model
   batch: 16
-  device: null                # e.g. "cuda:0", "cpu", "hailo" (later phases)
+  device: null                # "auto" (same as null) picks the best accelerator this
+                             # machine has: cuda:0, else mps (Apple Silicon), else cpu.
+                             # Ultralytics' own default is cuda-else-cpu, so without
+                             # the resolver an M-series Mac trains on CPU. "mps" forces
+                             # Apple Metal, "cuda:0"/"cpu" pin explicitly; an
+                             # unavailable request warns and falls back to auto.
+                             # Benchmarks ignore "auto" and keep the ultralytics
+                             # choice so gate latency stays comparable.
   freeze: null                # freeze first N backbone layers (usually null/10)
   project: null               # output dir for runs (default: data/training)
   seed: 1234
@@ -89,6 +109,20 @@ training:
   label_space: coco80
   lr0: null                   # initial LR override; null -> trainer default
   lrf: null                   # final LR factor override; null -> trainer default
+  # Augmentation forwarded to ultralytics (allowlisted keys only; a typo warns).
+  # Jitter is what stops the model from re-learning a fixed camera's
+  # background correlation out of a handful of tiles. copy_paste/erasing/
+  # auto_augment are inert for detection in ultralytics 8.4.x and are skipped.
+  # augment:
+  #   cutmix: 0.3
+  #   scale: 0.7
+  #   translate: 0.2
+  #   degrees: 5.0
+  #   hsv_h: 0.02
+  #   hsv_s: 0.7
+  #   hsv_v: 0.5
+  #   weight_decay: 0.001
+  #   close_mosaic: 15
 
 evaluation:
   golden_dataset: "golden-v001"
@@ -98,6 +132,15 @@ evaluation:
     - "yolov8n"
     - "yolov8s"
     - "yolov8l"
+  confidence: 0.25            # detector confidence floor for the golden pass
+  # Object-free background set scored after golden (relative to data.root).
+  # Golden is built from detection crops, so every golden image contains an
+  # object and cannot show a background hallucination; this set can.
+  # Written by `collect-background`; null skips the pass and the gate check.
+  background_set: null
+  background_conf_floor: 0.05 # low on purpose: see the weak hits a threshold removes
+  background_recall_budget: 0.02  # max recall a recommended per-class
+                              # min_confidence may cost; otherwise: retrain
 
 deployment:
   max_latency_ms: 20
@@ -112,6 +155,11 @@ deployment:
   # candidates against. Gate PASS requires a candidate to stay within all deltas
   # of this model.
   baseline: "yolov8l"
+  # Absolute background false-positive limits (counts, not deltas; they apply
+  # with or without a baseline). null/{} disables the checks. A missing
+  # measurement is reported, never treated as a pass.
+  max_background_fp_per_image: null   # e.g. 0.02
+  background_fp_by_class: {}          # e.g. {cat: 0}
 
 # P12 - Hailo ONNX -> HEF compile (see docs/hailo-deploy.md). Compilation runs
 # host-side and never needs a Hailo device. The Dataflow Compiler runs only on
@@ -126,27 +174,47 @@ hailo:
 # Versioned dataset build behavior (used by `run` and the webapp).
 dataset:
   verified_only: true          # false => ALSO write samples labeled only by Frigate (verified=0)
+  audited_only: true           # false => skip the audit gate (un-audited/DROPPED samples enter)
+  hard_negatives: true         # audited DROP crops with the VLM-confirmed no-object condition become train-only empty-label images
+  background_negatives: true   # mined background tiles + Frigate-marked false-positive
+                              # events become train-only empty-label images
+  background_ratio: 0.25       # those negatives, as a fraction of emitted positives
 
 # P13 - what `frigate-learn run` (and the nightly cron) executes.
+# Pipeline: collect → collect-background → build → benchmark-before → train →
+#           benchmark → gate → deploy.
+# `benchmark-before` scores the golden dataset before training starts (baseline
+# the user can refer to during the nightly run); `benchmark` re-scores after.
 automation:
   enable:
     - collect
+    - collect-background
     - build
-  till: "build"               # stop at this stage (inclusive)
+    - benchmark-before
+    - train
+    - benchmark
+    - gate
+    - deploy
+  till: "deploy"              # stop at this stage (inclusive)
   schedule: "0 3 * * *"       # cron shown in the systemd timer docs
 
 
 # --- Dataset audit & pseudo-labeling (frigate-learn audit run) -----------
-# SAM 3.1 (MLX, Apple Silicon) segments each existing Frigate crop; a VLM
-# (oMLX) independently verifies the object; sample is kept only when both
-# agree. Labels and classes always come from the Frigate vocabulary.
+# SAM 3.1 (MLX, Apple Silicon) and a blind reader (oMLX VLM or the on-device
+# decider) run a two-stage agreement protocol per crop: stage 1 asks whether
+# the Frigate label is right (all auditors must agree to KEEP); stage 2, only
+# on disagreement, checks whether any object is present at all (a confirmed
+# empty crop becomes a hard negative). No candidate list is ever sent to the
+# reader, so the protocol is independent of how many labels are in use.
 audit:
   pipeline_version: 1            # bump to invalidate all cached decisions
-  max_consecutive_vlm_errors: 5  # abort when the VLM server is down this many samples in a row
+  max_consecutive_vlm_errors: 5  # abort when the reader server is down this many samples in a row
   input: "data"                  # dataset root containing frigate.db + images/ or annotations/manifest.json
   output: "audit"                # per-sample caches + decisions + provenance
   training: "training_audit"     # exported positives/hard negatives + classes.txt
-  hard_negatives_enabled: false  # export VLM-confirmed false positives as hard negatives
+  # labels: []                   # empty = audit every label in the DB; set to a copy of
+                                 # top-level `classes:` to only audit labels the builder can emit
+  hard_negatives_enabled: false  # export reader-confirmed false positives as hard negatives
   negative_sampling_enabled: false
   samples_per_crop: 0            # optional in-crop random background negatives
   models:

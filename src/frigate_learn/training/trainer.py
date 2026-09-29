@@ -16,8 +16,71 @@ from pathlib import Path
 
 from ..config import AppConfig
 from ..db import Database
-from ..logutil import error, info
+from ..logutil import error, info, warning
 from .candidates import resolve
+from .device import resolve_device
+
+# ``training.augment`` keys forwarded to ultralytics, with the value types each
+# one takes. The allowlist is deliberate: a typo in YAML should warn, not
+# silently train with ultralytics' own default.
+AUGMENT_KEYS: dict[str, type] = {
+    "degrees": float,
+    "scale": float,
+    "translate": float,
+    "shear": float,
+    "perspective": float,
+    "flipud": float,
+    "fliplr": float,
+    "bgr": float,
+    "hsv_h": float,
+    "hsv_s": float,
+    "hsv_v": float,
+    "mosaic": float,
+    "mixup": float,
+    "cutmix": float,
+    "copy_paste": float,
+    "erasing": float,
+    "auto_augment": str,
+    "close_mosaic": int,
+    "weight_decay": float,
+    "warmup_epochs": float,
+    "multi_scale": float,
+    "rect": bool,
+    "cache": bool,
+}
+
+# Accepted by the ultralytics config schema but inert for detection training in
+# 8.4.x: CopyPaste returns early when ``instances.segments`` is empty, and
+# erasing/auto_augment only run on the classification path. Setting them looks
+# like it changed the recipe; it did not.
+AUGMENT_NO_OPS = ("copy_paste", "erasing", "auto_augment")
+
+
+def _augment_overrides(config: AppConfig) -> dict:
+    """Validate ``training.augment`` and return ultralytics kwargs."""
+    out: dict = {}
+    for key, value in (config.training.augment or {}).items():
+        expected = AUGMENT_KEYS.get(key)
+        if expected is None:
+            warning("ignoring unknown training.augment key", key=key)
+            continue
+        if key in AUGMENT_NO_OPS:
+            warning(
+                "training.augment key is a no-op for detection",
+                key=key,
+                hint="use mixup/cutmix (or mined background negatives) instead",
+            )
+            continue
+        if expected is bool:
+            out[key] = bool(value)
+        elif expected is str:
+            out[key] = str(value)
+        else:
+            try:
+                out[key] = expected(value)
+            except (TypeError, ValueError):
+                warning("ignoring non-numeric training.augment value", key=key, value=repr(value))
+    return out
 
 
 @dataclass
@@ -237,8 +300,9 @@ class Trainer:
         epochs = epochs or cfg.epochs
         imgsz = imgsz or cfg.image_size
         batch = batch or cfg.batch
-        device = device or cfg.device
+        requested_device = device or cfg.device
         freeze = freeze if freeze is not None else cfg.freeze
+        augment = _augment_overrides(self.config)
 
         info(
             "training launch",
@@ -247,10 +311,18 @@ class Trainer:
             epochs=epochs,
             imgsz=imgsz,
             dry_run=dry_run,
+            augment=len(augment) or None,
         )
 
         if dry_run:
             return self._dry_run_result(candidate.weights, dataset_version, run_dir, tag=tag)
+
+        device = resolve_device(requested_device)
+        info(
+            "training device",
+            device=device or "ultralytics-default",
+            requested=requested_device or "auto",
+        )
 
         bridge = None
         try:
@@ -269,6 +341,7 @@ class Trainer:
                     "name": name,
                     "exist_ok": True,
                     "seed": seed,
+                    **augment,
                 }
                 if device is not None:
                     overrides["device"] = device
@@ -294,6 +367,7 @@ class Trainer:
                 _forward_only(*bridge[:2])
                 kwargs: dict = {
                     "seed": seed,
+                    **augment,
                 }
                 if device is not None:
                     kwargs["device"] = device

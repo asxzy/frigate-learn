@@ -224,40 +224,52 @@ class SamResult:
 
 @dataclass(frozen=True)
 class VlmResult:
-    """Strictly-parsed independent VLM judgement for one object.
+    """Stage-1 agreement verdict for one object.
 
-    The VLM is never told the expected class. It reports only its own
-    reading of the crop plus the detection box: whether the box covers the
-    object and what label the object is (empty string = no object found).
-    Class agreement with SAM/Frigate is computed later by the decision
-    engine, never by the model.
+    The reader is asked the verification question directly: does the box
+    contain an object of the Frigate label, and does it tightly cover it?
+    ``label_agrees`` is the reader's independent yes/no on the label; the
+    expected class is named by the question itself, never offered as a
+    candidate list. Agreement with SAM is computed by the decision engine.
     """
 
-    bbox_covers_object: bool
-    class_label: str
+    label_agrees: bool
+    box_covers_object: bool
     raw: dict[str, Any]
-
-    @property
-    def object_present(self) -> bool:
-        return bool(self.class_label.strip())
 
     def as_dict(self) -> dict[str, Any]:
         return {
-            "bbox_covers_object": self.bbox_covers_object,
-            "class_label": self.class_label,
+            "label_agrees": self.label_agrees,
+            "box_covers_object": self.box_covers_object,
         }
 
     @property
     def all_conditions_met(self) -> bool:
-        return self.bbox_covers_object and self.object_present
+        return self.label_agrees and self.box_covers_object
 
     def failing_conditions(self) -> list[str]:
         failed = []
-        if not self.object_present:
-            failed.append("object_present")
-        if not self.bbox_covers_object:
+        if not self.label_agrees:
+            failed.append("label_mismatch")
+        if not self.box_covers_object:
             failed.append("bbox_covers")
         return failed
+
+
+@dataclass(frozen=True)
+class PresenceVerdict:
+    """Stage-2 presence verdict: is any object present in the box?
+
+    Asked only when the Stage-1 auditors do not all agree. The question
+    names no label, so a confirmed ``object_present=False`` is a false
+    positive of the base detector independent of any class.
+    """
+
+    object_present: bool
+    raw: dict[str, Any]
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"object_present": self.object_present}
 
 
 @dataclass(frozen=True)
@@ -356,6 +368,7 @@ __all__ = [
     "FrigateObject",
     "GeometryMetrics",
     "Mask",
+    "PresenceVerdict",
     "SamCandidate",
     "SamResult",
     "VlmResult",

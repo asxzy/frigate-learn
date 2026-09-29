@@ -14,6 +14,7 @@ from frigate_learn.config import AppConfig
 from frigate_learn.db import Database
 from frigate_learn.frigate.client import FrigateAPIError
 from frigate_learn.frigate.events import parse_event
+from frigate_learn.frigate.region import region_crop_geometry
 from frigate_learn.frigate.reviews import parse_review
 from frigate_learn.models import Annotation, Sample
 
@@ -26,12 +27,17 @@ class FakeFrigate:
         reviews_raw: list[dict],
         events_raw: dict[str, dict],
         fail_ids: set[str] | None = None,
+        frame_sizes: dict[str, tuple[int, int]] | None = None,
     ) -> None:
         self.reviews = [parse_review(r) for r in reviews_raw]
         self.events = {eid: parse_event(raw) for eid, raw in events_raw.items()}
         self.fail_ids = fail_ids or set()
         self.closed = False
         self.downloads: list[tuple[str, str, Path, object]] = []
+        self.frame_sizes = frame_sizes or {"front": (1280, 720)}
+
+    def get_camera_frame_sizes(self) -> dict[str, tuple[int, int]]:
+        return dict(self.frame_sizes)
 
     def list_reviews(self, after, before=None, cameras=None, labels=None,
                      severity=None, limit=None, **kw):
@@ -292,23 +298,33 @@ def test_labels_cameras_filters_passthrough(config, db):
     assert fake.last_kwargs["severity"] == ["alert"]
 
 
-def test_default_collects_full_frames_not_crops(config, db):
+def test_default_collects_region_crops_not_frames(config, db):
     fake = FakeFrigate(
         reviews_raw=[_review("r1", "front", 200, ["e1"])],
         events_raw={"e1": _event("e1", "front", "person", 200)},
     )
     summary = Collector(config, db, client=fake).collect(from_ts=0)
     assert summary.new_samples == 1
-    assert summary.new_annotations == 1
-    assert [d[0] for d in fake.downloads] == ["clean"]
+    assert summary.new_annotations == 0
+    assert [d[0] for d in fake.downloads] == ["crop"]
     with db.session() as s:
         row = s.query(Sample).one()
         attrs = s.query(Annotation).all()
-    assert len(attrs) == 1  # full-frame mode writes the Frigate box as annotation
-    assert (row.frigate_x1, row.frigate_y1, row.frigate_x2, row.frigate_y2) == (0.1, 0.2, 0.4, 0.8)
+    assert attrs == []  # crop mode keeps one sample per event; boxes live on the sample
+    assert _crop_box(row) == _expected_crop_box()
     image = Path(row.image_path)
     assert image.is_file()
-    assert image.read_bytes().startswith(b"\xff\xd8\xff\xe0fakejpeg-")
+    assert image.read_bytes().startswith(b"\xff\xd8\xff\xe0fakecrop-")
+
+
+def _crop_box(row) -> tuple[float, float, float, float]:
+    return (row.frigate_x1, row.frigate_y1, row.frigate_x2, row.frigate_y2)
+
+
+def _expected_crop_box() -> tuple[float, float, float, float]:
+    box = region_crop_geometry(1280, 720, (0.1, 0.2, 0.4, 0.8), 320)
+    assert box is not None
+    return box[2]
 
 
 def test_refresh_images_replaces_prior_samples(config, db):
@@ -360,10 +376,33 @@ def test_region_crop_opt_in_collects_crops(config, db):
         row = s.query(Sample).one()
         attrs = s.query(Annotation).all()
     assert attrs == []
-    assert (row.frigate_x1, row.frigate_y1, row.frigate_x2, row.frigate_y2) == (0.1, 0.2, 0.4, 0.8)
+    assert _crop_box(row) == _expected_crop_box()
     image = Path(row.image_path)
     assert image.is_file()
     assert image.read_bytes().startswith(b"\xff\xd8\xff\xe0fakecrop-")
+
+
+def test_region_crop_converts_box_to_crop_space(config, db):
+    config.collection.region_crop = True
+    fake = FakeFrigate(
+        reviews_raw=[_review("r1", "front", 200, ["e1"])],
+        events_raw={"e1": _event("e1", "front", "person", 200, box=[0.1, 0.2, 0.3, 0.6])},
+    )
+    Collector(config, db, client=fake).collect(from_ts=0)
+    with db.session() as s:
+        row = s.query(Sample).one()
+    assert _crop_box(row) == _expected_crop_box()
+
+
+def test_region_crop_missing_frame_size_fails_event(config, db):
+    config.collection.region_crop = True
+    fake = FakeFrigate(
+        reviews_raw=[_review("r1", "other_cam", 200, ["e1"])],
+        events_raw={"e1": _event("e1", "other_cam", "person", 200)},
+    )
+    summary = Collector(config, db, client=fake).collect(from_ts=0)
+    assert summary.new_samples == 0
+    assert summary.failures == 1
 
 
 def test_region_crop_opt_in_height_from_training(config, db):
@@ -550,6 +589,44 @@ def test_delete_event_merged_removes_only_that_annotation(config, db):
         assert s.query(Sample).count() == 0
         assert s.query(Annotation).count() == 0
     assert not image.exists()
+
+
+def test_false_positive_events_become_negative_samples(config, db, tmp_path):
+    config.collection.region_crop = False
+    fp_event = _event("e1", "front", "cat", 200)
+    fp_event["false_positive"] = True
+    fake = FakeFrigate(
+        reviews_raw=[_review("r1", "front", 200, ["e1", "e2"])],
+        events_raw={"e1": fp_event, "e2": _event("e2", "front", "person", 150)},
+    )
+    summary = Collector(config, db, client=fake).collect(from_ts=0)
+    assert summary.new_samples == 2
+    assert summary.false_positive_samples == 1
+
+    with db.session() as s:
+        rows = {r.event_id: r for r in s.query(Sample).all()}
+        anns = {a.sample_id for a in s.query(Annotation).all()}
+    assert rows["e1"].source == "frigate_fp"
+    assert rows["e1"].frigate_label == "cat"          # metadata kept for the audit
+    assert rows["e2"].source == "frigate"
+    assert rows["e1"].id not in anns                  # no training label from an FP
+
+
+def test_false_positive_event_crop_keeps_domain(config, db, tmp_path):
+    config.collection.region_crop = True
+    fp_event = _event("e1", "cat_cam", "cat", 200)
+    fp_event["false_positive"] = True
+    fake = FakeFrigate(
+        reviews_raw=[_review("r1", "cat_cam", 200, ["e1"])],
+        events_raw={"e1": fp_event},
+        frame_sizes={"cat_cam": (1280, 720)},
+    )
+    Collector(config, db, client=fake).collect(from_ts=0)
+    with db.session() as s:
+        row = s.query(Sample).one()
+    assert row.source == "frigate_fp"
+    assert row.event_id == "e1"
+    assert Path(row.image_path).is_file()
 
 
 def test_collect_record_job_false_records_no_job(config, db):

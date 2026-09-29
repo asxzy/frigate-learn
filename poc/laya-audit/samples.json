@@ -1,0 +1,3881 @@
+[
+ {
+  "sample_id": "00582779-a849-4393-8656-1137603d6580",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "car",
+  "frigate_score": 0.7619487643241882,
+  "bbox": [
+   1024.0,
+   330.0,
+   1129.0,
+   382.0
+  ],
+  "sam_class": "car",
+  "vlm_label": "car"
+ },
+ {
+  "sample_id": "0170f9a3-e94e-4d9a-92b0-2a4c73a0723a",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "cat",
+  "frigate_score": 0.8581170439720154,
+  "bbox": [
+   109.0,
+   1.0,
+   1133.0,
+   495.0
+  ],
+  "sam_class": "cat",
+  "vlm_label": "cat"
+ },
+ {
+  "sample_id": "05de7db7-61ba-43e3-bdc7-d8b63b5dfaba",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "car",
+  "frigate_score": 0.8137316703796387,
+  "bbox": [
+   10.0,
+   256.0,
+   750.0,
+   550.0
+  ],
+  "sam_class": "car",
+  "vlm_label": "car"
+ },
+ {
+  "sample_id": "0600ee36-b692-4686-8d3c-4c68873bcf8d",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "car",
+  "frigate_score": 0.8772634267807007,
+  "bbox": [
+   682.0,
+   323.0,
+   871.0,
+   394.00000000000006
+  ],
+  "sam_class": "car",
+  "vlm_label": "car"
+ },
+ {
+  "sample_id": "060d2bed-c987-42f7-a112-7da823a7f028",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "car",
+  "frigate_score": 0.906201183795929,
+  "bbox": [
+   683.0,
+   322.0,
+   861.9999999999999,
+   396.00000000000006
+  ],
+  "sam_class": "car",
+  "vlm_label": "car"
+ },
+ {
+  "sample_id": "06a18ac6-f60c-48af-b8a7-f0ec8e442861",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.791767418384552,
+  "bbox": [
+   481.0,
+   338.0,
+   505.0,
+   398.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "06e36ca5-2fee-47ee-9489-dfcd8192aa3c",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9099000096321106,
+  "bbox": [
+   639.0,
+   321.0,
+   901.0,
+   718.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "08f967c2-b817-42eb-baf6-51c4efab1835",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.8914060592651367,
+  "bbox": [
+   405.0,
+   213.0,
+   555.0,
+   508.99999999999994
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "0a49de14-2744-48fd-9dff-d3ec9bd2555a",
+  "status": "DROP",
+  "reason": "vlm_conditions",
+  "failing_conditions": [
+   "object_present",
+   "bbox_covers"
+  ],
+  "frigate_label": "person",
+  "frigate_score": 0.7768985033035278,
+  "bbox": [
+   969.0,
+   235.0,
+   991.0000000000001,
+   273.0
+  ],
+  "sam_class": "person",
+  "vlm_label": ""
+ },
+ {
+  "sample_id": "0b205fc8-00ed-43ee-be79-ee290b55aceb",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.8877072930335999,
+  "bbox": [
+   719.0,
+   432.0,
+   781.0000000000001,
+   626.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "0b48fb18-450f-4ef8-aaaa-a72eaf3df29f",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.8581170439720154,
+  "bbox": [
+   1007.0,
+   473.0,
+   1150.0,
+   719.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "0d273274-5d4a-4a56-9b3f-83fce58d14e9",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9025024175643921,
+  "bbox": [
+   188.0,
+   141.0,
+   315.0,
+   413.99999999999994
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "0d8ab2d5-e356-4d9a-9813-30695e19c276",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9209963083267212,
+  "bbox": [
+   629.0,
+   281.0,
+   883.0,
+   707.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "0f1a8e4b-c3f6-4e32-9c18-e93efa4bc2bb",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9431890249252319,
+  "bbox": [
+   384.0,
+   235.0,
+   630.0,
+   711.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "11eafd86-0e60-4041-9419-a0e280368b79",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "car",
+  "frigate_score": 0.8177879452705383,
+  "bbox": [
+   521.0,
+   308.0,
+   687.0,
+   375.99999999999994
+  ],
+  "sam_class": "car",
+  "vlm_label": "car"
+ },
+ {
+  "sample_id": "12b5a9ed-261e-4f69-ac42-8cb35777a3f6",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "car",
+  "frigate_score": 0.9283939003944397,
+  "bbox": [
+   202.0,
+   162.0,
+   991.0000000000001,
+   468.0
+  ],
+  "sam_class": "car",
+  "vlm_label": "car"
+ },
+ {
+  "sample_id": "12bf506f-42da-4b04-a82d-4133a833c6c6",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9320926666259766,
+  "bbox": [
+   672.0,
+   24.0,
+   761.0000000000001,
+   181.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "12c3ffbd-59b7-41aa-9c04-b8cb4f3d9a04",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.8766109347343445,
+  "bbox": [
+   78.0,
+   274.0,
+   186.0,
+   508.99999999999994
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "12db48a9-a909-4ed8-bbd7-ce0c3e87159d",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9283939003944397,
+  "bbox": [
+   752.0,
+   147.0,
+   1085.0,
+   701.0000000000001
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "13ccb180-4433-4595-9a83-d2d08bbcbfe3",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.6914024949073792,
+  "bbox": [
+   717.0,
+   383.0,
+   752.0,
+   456.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "150f9bc8-6bec-408a-a495-a03a6a63145f",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "cat",
+  "frigate_score": 0.6731780171394348,
+  "bbox": [
+   652.0,
+   2.0,
+   1117.0,
+   278.0
+  ],
+  "sam_class": "cat",
+  "vlm_label": "cat"
+ },
+ {
+  "sample_id": "1703d179-297e-477e-afad-ffc33b4037fb",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9431890249252319,
+  "bbox": [
+   639.0,
+   360.0,
+   744.0,
+   654.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "197d9fa5-5fd4-4370-b71d-6d88e2be17b7",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9246951341629028,
+  "bbox": [
+   458.0,
+   220.00000000000003,
+   685.0,
+   595.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "1a101307-98e6-46eb-807d-69f48ea70b01",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.8951048851013184,
+  "bbox": [
+   452.0,
+   151.0,
+   562.0,
+   345.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "1a206b97-94f0-4a0a-b5e9-dc1dc4bd7066",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "cat",
+  "frigate_score": 0.537640392780304,
+  "bbox": [
+   1.0,
+   28.0,
+   891.0,
+   712.0
+  ],
+  "sam_class": "cat",
+  "vlm_label": "cat"
+ },
+ {
+  "sample_id": "1bb5ed3a-9322-4dbf-a7e1-40209f5c74a7",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.8995667099952698,
+  "bbox": [
+   341.0,
+   347.0,
+   384.0,
+   431.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "1eeedb80-4353-4ed9-a100-bbe687ee28aa",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "car",
+  "frigate_score": 0.8772634267807007,
+  "bbox": [
+   412.0,
+   292.0,
+   633.0,
+   387.0
+  ],
+  "sam_class": "car",
+  "vlm_label": "car"
+ },
+ {
+  "sample_id": "1f8850a2-34fb-4aff-9163-7af5408cd72f",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9431890249252319,
+  "bbox": [
+   569.0,
+   188.0,
+   624.0,
+   287.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "216b4a84-7b99-43b2-887c-6b19e3bd65a6",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "car",
+  "frigate_score": 0.9394902586936951,
+  "bbox": [
+   578.0,
+   310.0,
+   763.0,
+   385.0
+  ],
+  "sam_class": "car",
+  "vlm_label": "car"
+ },
+ {
+  "sample_id": "21702456-0067-4f89-af86-54a2393969ea",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9246951341629028,
+  "bbox": [
+   749.0,
+   173.0,
+   817.0,
+   372.00000000000006
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "226952c6-ca5f-47f4-a0e9-def784f23418",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.8951048851013184,
+  "bbox": [
+   618.0,
+   346.0,
+   738.0,
+   702.0000000000001
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "2440f03f-730d-4e52-9004-dedb5ad70b07",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "cat",
+  "frigate_score": 0.5252268314361572,
+  "bbox": [
+   653.0,
+   2.0,
+   1078.0,
+   264.0
+  ],
+  "sam_class": "cat",
+  "vlm_label": "cat"
+ },
+ {
+  "sample_id": "265407c5-423d-4a3b-8028-bc78c386dc0b",
+  "status": "DROP",
+  "reason": "vlm_conditions",
+  "failing_conditions": [
+   "object_present",
+   "bbox_covers"
+  ],
+  "frigate_label": "person",
+  "frigate_score": 0.6616647839546204,
+  "bbox": [
+   349.0,
+   43.0,
+   373.0,
+   62.99999999999999
+  ],
+  "sam_class": "person",
+  "vlm_label": ""
+ },
+ {
+  "sample_id": "26ee06e1-71df-4db7-948e-ecacfe677e77",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9431890249252319,
+  "bbox": [
+   375.0,
+   322.0,
+   622.0,
+   719.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "293cde74-8602-4f2b-848c-ff527778d0f1",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9025024175643921,
+  "bbox": [
+   813.0,
+   305.0,
+   956.0,
+   694.9999999999999
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "29734a9b-e679-4d30-ab5c-a93a9d0715ab",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "car",
+  "frigate_score": 0.8995667099952698,
+  "bbox": [
+   369.0,
+   320.0,
+   563.0,
+   389.0
+  ],
+  "sam_class": "car",
+  "vlm_label": "car"
+ },
+ {
+  "sample_id": "29fee9d8-613b-459e-b7d3-7c4c7e2cdb5f",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "cat",
+  "frigate_score": 0.9099000096321106,
+  "bbox": [
+   1054.0,
+   1.0,
+   1279.0,
+   561.0
+  ],
+  "sam_class": "cat",
+  "vlm_label": "cat"
+ },
+ {
+  "sample_id": "29fef513-79d8-4007-9a7f-3978d74d6314",
+  "status": "DROP",
+  "reason": "vlm_conditions",
+  "failing_conditions": [
+   "object_present",
+   "bbox_covers"
+  ],
+  "frigate_label": "person",
+  "frigate_score": 0.7992018461227417,
+  "bbox": [
+   330.0,
+   45.0,
+   341.0,
+   68.0
+  ],
+  "sam_class": "person",
+  "vlm_label": ""
+ },
+ {
+  "sample_id": "2ba6b885-a924-4c1f-a116-aedf192c6631",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.8359243869781494,
+  "bbox": [
+   113.0,
+   420.0,
+   229.0,
+   719.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "2f5fd32b-8ff6-4d52-aad9-3062a6224c4b",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9431890249252319,
+  "bbox": [
+   763.0,
+   287.0,
+   910.0,
+   642.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "2f90bd61-9893-4a81-b969-34873d5a23f3",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9320926666259766,
+  "bbox": [
+   337.0,
+   329.0,
+   550.0,
+   708.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "2fdbbe5e-631b-4819-b1cc-692302592c37",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9246951341629028,
+  "bbox": [
+   424.0,
+   80.0,
+   582.0,
+   527.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "308950b5-5eba-4c46-8ded-beb071593ce4",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9431890249252319,
+  "bbox": [
+   745.0,
+   110.00000000000001,
+   809.0,
+   228.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "311343e2-e1ed-4a97-9497-2e8e30076659",
+  "status": "DROP",
+  "reason": "vlm_conditions",
+  "failing_conditions": [
+   "bbox_covers"
+  ],
+  "frigate_label": "person",
+  "frigate_score": 0.9431890249252319,
+  "bbox": [
+   255.0,
+   292.0,
+   383.0,
+   510.99999999999994
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "31babe5b-fc3d-4347-8135-805f00de097c",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.8988036513328552,
+  "bbox": [
+   57.0,
+   298.0,
+   171.0,
+   491.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "31fc99eb-de38-44cb-8df9-e9d27b4c071c",
+  "status": "DROP",
+  "reason": "vlm_conditions",
+  "failing_conditions": [
+   "object_present",
+   "bbox_covers"
+  ],
+  "frigate_label": "person",
+  "frigate_score": 0.6653819680213928,
+  "bbox": [
+   361.0,
+   42.0,
+   371.0,
+   62.99999999999999
+  ],
+  "sam_class": "person",
+  "vlm_label": ""
+ },
+ {
+  "sample_id": "3298ab50-8cac-4fd6-b6cf-efa2a4e0477e",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9431890249252319,
+  "bbox": [
+   790.0,
+   316.0,
+   979.0,
+   717.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "33a6fe00-6405-4aa9-82da-47de7a0d779f",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.7248574495315552,
+  "bbox": [
+   991.0,
+   125.0,
+   1045.0,
+   230.99999999999997
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "34ec52fb-f036-4b95-aba2-fa406244a63c",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.758312463760376,
+  "bbox": [
+   970.0,
+   238.0,
+   992.0,
+   273.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "3517ddc6-1ffc-498a-9d61-886fa4dbe904",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "cat",
+  "frigate_score": 0.8803097605705261,
+  "bbox": [
+   80.0,
+   1.0,
+   1152.0,
+   709.0
+  ],
+  "sam_class": "cat",
+  "vlm_label": "cat"
+ },
+ {
+  "sample_id": "37c44065-cb13-4f3a-988a-90cbb6cece47",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "cat",
+  "frigate_score": 0.7989365458488464,
+  "bbox": [
+   225.0,
+   1.0,
+   979.0,
+   552.0
+  ],
+  "sam_class": "cat",
+  "vlm_label": "cat"
+ },
+ {
+  "sample_id": "3814013d-0dea-49fb-b5ba-480903702608",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.8433219194412231,
+  "bbox": [
+   355.0,
+   397.0,
+   496.0,
+   716.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "3ac38401-6528-4559-a533-c8edf81c4691",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "car",
+  "frigate_score": 0.8289395570755005,
+  "bbox": [
+   634.0,
+   112.0,
+   883.0,
+   266.0
+  ],
+  "sam_class": "car",
+  "vlm_label": "car"
+ },
+ {
+  "sample_id": "3ada59f2-fb2b-44cb-a092-ebd4f20c4c9d",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.8177879452705383,
+  "bbox": [
+   878.0,
+   329.0,
+   902.0,
+   389.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "3c01a475-2cca-426a-8d0c-ec65480821de",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9283939003944397,
+  "bbox": [
+   465.0,
+   381.0,
+   636.0,
+   659.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "3d06051e-fe4d-4040-9563-c0bf24203d45",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.7657468914985657,
+  "bbox": [
+   853.0,
+   204.0,
+   1134.0,
+   699.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "3dd31cb0-63f8-4ad6-b7f1-c74e76f85a7a",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "car",
+  "frigate_score": 0.8995667099952698,
+  "bbox": [
+   312.0,
+   335.0,
+   525.0,
+   414.99999999999994
+  ],
+  "sam_class": "car",
+  "vlm_label": "car"
+ },
+ {
+  "sample_id": "3e5db8f9-a40c-4e09-9467-5fd14cdad06f",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9431890249252319,
+  "bbox": [
+   518.0,
+   346.0,
+   655.0,
+   659.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "4150c1f1-68cb-45a4-9711-7db788cb13bd",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "cat",
+  "frigate_score": 0.9099000096321106,
+  "bbox": [
+   1.0,
+   3.0,
+   1098.0,
+   580.0
+  ],
+  "sam_class": "cat",
+  "vlm_label": "cat"
+ },
+ {
+  "sample_id": "4161b01b-a44f-4004-b86f-c0778f0f8e4e",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "cat",
+  "frigate_score": 0.593986988067627,
+  "bbox": [
+   916.0,
+   0.0,
+   1279.0,
+   366.0
+  ],
+  "sam_class": "cat",
+  "vlm_label": "cat"
+ },
+ {
+  "sample_id": "419f4d75-b3cb-4a6e-a1a7-8b2fe7d29868",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9431890249252319,
+  "bbox": [
+   469.0,
+   288.0,
+   636.0,
+   680.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "41be0ba4-ad97-4f1f-acb7-4eaf70a5a27d",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9172975420951843,
+  "bbox": [
+   0.0,
+   270.0,
+   68.0,
+   520.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "43c4154a-0768-4d0a-b248-fba843204395",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "car",
+  "frigate_score": 0.8877072930335999,
+  "bbox": [
+   377.0,
+   218.99999999999997,
+   1230.0,
+   711.0
+  ],
+  "sam_class": "car",
+  "vlm_label": "car"
+ },
+ {
+  "sample_id": "4404ae41-b26b-4144-9411-87bf5cbe68ef",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "car",
+  "frigate_score": 0.9357914328575134,
+  "bbox": [
+   10.0,
+   257.0,
+   693.0,
+   515.0
+  ],
+  "sam_class": "car",
+  "vlm_label": "car"
+ },
+ {
+  "sample_id": "44c17b49-791a-4000-a63a-41245fd51383",
+  "status": "DROP",
+  "reason": "vlm_conditions",
+  "failing_conditions": [
+   "object_present",
+   "bbox_covers"
+  ],
+  "frigate_label": "person",
+  "frigate_score": 0.7880501747131348,
+  "bbox": [
+   970.0,
+   236.0,
+   992.0,
+   273.0
+  ],
+  "sam_class": "person",
+  "vlm_label": ""
+ },
+ {
+  "sample_id": "44fb0bda-3343-4453-92a4-e057d3ec7b66",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9209963083267212,
+  "bbox": [
+   170.0,
+   210.0,
+   252.0,
+   444.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "45ab2b62-bb73-466d-b6ac-bb188103eeea",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.7508779764175415,
+  "bbox": [
+   692.0,
+   194.0,
+   767.0,
+   363.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "469c3921-59dc-4b36-8001-166503d3e3f9",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "car",
+  "frigate_score": 0.824828028678894,
+  "bbox": [
+   201.0,
+   320.0,
+   518.0,
+   430.0
+  ],
+  "sam_class": "car",
+  "vlm_label": "car"
+ },
+ {
+  "sample_id": "4777fdcb-4b44-4f2c-9a75-934b05d4f5ec",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9357914328575134,
+  "bbox": [
+   104.0,
+   269.0,
+   470.0,
+   717.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "47871fa2-6993-435d-90fd-7d018d4e8dbe",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.8512428998947144,
+  "bbox": [
+   967.0,
+   318.0,
+   995.0,
+   367.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "495717e4-291f-4c67-be54-d92d6ebc0e80",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "car",
+  "frigate_score": 0.8803097605705261,
+  "bbox": [
+   1039.0,
+   319.0,
+   1163.0,
+   387.0
+  ],
+  "sam_class": "car",
+  "vlm_label": "car"
+ },
+ {
+  "sample_id": "49c2381b-5f18-4ec3-bdde-4e63a8b91313",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9431890249252319,
+  "bbox": [
+   154.0,
+   281.0,
+   341.0,
+   663.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "4a0fff75-1401-4a40-912d-a0edf28c4a5f",
+  "status": "DROP",
+  "reason": "vlm_conditions",
+  "failing_conditions": [
+   "class_mismatch"
+  ],
+  "frigate_label": "person",
+  "frigate_score": 0.7286597490310669,
+  "bbox": [
+   643.0,
+   226.0,
+   708.0,
+   345.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "cat"
+ },
+ {
+  "sample_id": "4b4d2070-9fc5-48c4-9eaa-0f843f5cfb08",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9431890249252319,
+  "bbox": [
+   524.0,
+   315.0,
+   804.0,
+   712.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "4de67deb-77a9-40ee-8acb-33240cf5ea76",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "cat",
+  "frigate_score": 0.8507195115089417,
+  "bbox": [
+   959.0,
+   0.0,
+   1279.0,
+   501.0
+  ],
+  "sam_class": "cat",
+  "vlm_label": "cat"
+ },
+ {
+  "sample_id": "4e1361a8-daa4-4503-a6c0-6e157a07b215",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9099000096321106,
+  "bbox": [
+   126.0,
+   158.0,
+   209.0,
+   361.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "4ed1a45f-8ec7-48c8-b1f7-32bcc4054dda",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9320926666259766,
+  "bbox": [
+   691.0,
+   296.0,
+   798.9999999999999,
+   585.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "4efc9aa9-222a-4241-83ec-8f7a3a200a1c",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.7582499980926514,
+  "bbox": [
+   552.0,
+   388.0,
+   709.0,
+   684.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "4fcc801e-2810-42d2-9534-cf18202487bb",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.8289395570755005,
+  "bbox": [
+   1184.0,
+   352.0,
+   1215.0,
+   423.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "500d1e93-bada-45b1-a608-87b8cdd25b01",
+  "status": "DROP",
+  "reason": "vlm_conditions",
+  "failing_conditions": [
+   "object_present"
+  ],
+  "frigate_label": "person",
+  "frigate_score": 0.7322919368743896,
+  "bbox": [
+   316.0,
+   114.0,
+   375.0,
+   184.99999999999997
+  ],
+  "sam_class": "person",
+  "vlm_label": ""
+ },
+ {
+  "sample_id": "52bce460-3320-4b63-97ea-1fd82ca18a16",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9025024175643921,
+  "bbox": [
+   426.0,
+   147.0,
+   641.0,
+   597.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "5544ef91-4083-4448-8886-c6d94226fd73",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9246951341629028,
+  "bbox": [
+   212.0,
+   175.0,
+   455.0,
+   681.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "557f1f81-5114-4a70-ae0d-88827fd4b06c",
+  "status": "DROP",
+  "reason": "vlm_conditions",
+  "failing_conditions": [
+   "class_mismatch"
+  ],
+  "frigate_label": "person",
+  "frigate_score": 0.8438084721565247,
+  "bbox": [
+   697.0,
+   370.99999999999994,
+   730.0,
+   439.99999999999994
+  ],
+  "sam_class": "person",
+  "vlm_label": "cat"
+ },
+ {
+  "sample_id": "56a6d034-6b60-4bf2-864b-02c2400766f9",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9431890249252319,
+  "bbox": [
+   477.0,
+   342.0,
+   529.0,
+   446.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "58590a87-f60f-48f6-9107-75374120dead",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "car",
+  "frigate_score": 0.9099000096321106,
+  "bbox": [
+   548.0,
+   195.99999999999997,
+   1278.0,
+   620.0
+  ],
+  "sam_class": "car",
+  "vlm_label": "car"
+ },
+ {
+  "sample_id": "595a630c-956f-434d-8fb6-d43366bbcf04",
+  "status": "DROP",
+  "reason": "vlm_conditions",
+  "failing_conditions": [
+   "object_present"
+  ],
+  "frigate_label": "person",
+  "frigate_score": 0.8029190301895142,
+  "bbox": [
+   656.0,
+   270.0,
+   743.9999999999999,
+   411.0
+  ],
+  "sam_class": "person",
+  "vlm_label": ""
+ },
+ {
+  "sample_id": "598da37f-343e-4c69-925a-03d5288d0d98",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.8772634267807007,
+  "bbox": [
+   747.0,
+   354.0,
+   782.0,
+   435.99999999999994
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "5a37885a-966f-4aa0-a52f-a6b4036983b6",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "cat",
+  "frigate_score": 0.8137316703796387,
+  "bbox": [
+   0.0,
+   0.0,
+   1234.0,
+   397.0
+  ],
+  "sam_class": "cat",
+  "vlm_label": "cat"
+ },
+ {
+  "sample_id": "5ae3b66e-7ccc-4b44-8df1-fed0e066bc5b",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "cat",
+  "frigate_score": 0.7989365458488464,
+  "bbox": [
+   16.0,
+   3.0,
+   1261.0,
+   709.0
+  ],
+  "sam_class": "cat",
+  "vlm_label": "cat"
+ },
+ {
+  "sample_id": "5b71bf42-9dc6-414b-a04f-92539a07fb91",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "car",
+  "frigate_score": 0.9135987758636475,
+  "bbox": [
+   195.0,
+   172.0,
+   1134.0,
+   552.0
+  ],
+  "sam_class": "car",
+  "vlm_label": "car"
+ },
+ {
+  "sample_id": "5f1cf39f-c003-4497-b14a-8ba271d4dfc2",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "car",
+  "frigate_score": 0.8921322822570801,
+  "bbox": [
+   396.0,
+   312.0,
+   576.0,
+   383.0
+  ],
+  "sam_class": "car",
+  "vlm_label": "car"
+ },
+ {
+  "sample_id": "6022ff2e-52e1-4561-8405-ad4e911ce334",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.8846978545188904,
+  "bbox": [
+   342.0,
+   97.99999999999999,
+   380.0,
+   168.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "60c00d97-7537-4f9a-9edb-ee79c60c1d8c",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9431890249252319,
+  "bbox": [
+   638.0,
+   184.0,
+   722.0,
+   399.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "61ace8f3-a700-40b1-b595-12a532de17d1",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.8137316703796387,
+  "bbox": [
+   1054.0,
+   420.0,
+   1234.0,
+   718.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "628e3c8e-0864-4e5e-8971-83af7ac9f161",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "car",
+  "frigate_score": 0.8809806108474731,
+  "bbox": [
+   682.0,
+   262.0,
+   897.0,
+   372.99999999999994
+  ],
+  "sam_class": "car",
+  "vlm_label": "car"
+ },
+ {
+  "sample_id": "62aef497-883c-4054-831c-54094b5f9689",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9099000096321106,
+  "bbox": [
+   1.0,
+   47.0,
+   274.0,
+   433.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "62ee2f29-e350-4a25-afa1-4ba27a68802a",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9431890249252319,
+  "bbox": [
+   568.0,
+   222.0,
+   795.0,
+   706.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "6499a713-240f-481e-bad6-4b356fe1e1b2",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9431890249252319,
+  "bbox": [
+   123.0,
+   410.0,
+   310.0,
+   717.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "6580e0dc-4434-4027-afef-9a47b2b65ce6",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.8400912284851074,
+  "bbox": [
+   704.0,
+   380.0,
+   751.0000000000001,
+   455.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "66dc8dba-9025-4153-8671-d57faafc7847",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.8846978545188904,
+  "bbox": [
+   622.0,
+   173.0,
+   662.0,
+   250.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "698fe68c-0f3b-4194-b161-31c453bddc3e",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "cat",
+  "frigate_score": 0.8729121685028076,
+  "bbox": [
+   233.0,
+   1.0,
+   1107.0,
+   711.0
+  ],
+  "sam_class": "cat",
+  "vlm_label": "cat"
+ },
+ {
+  "sample_id": "6b83c105-6151-4bdd-b6fb-3e66a228de68",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "car",
+  "frigate_score": 0.884008526802063,
+  "bbox": [
+   865.0,
+   314.0,
+   1012.0,
+   386.0
+  ],
+  "sam_class": "car",
+  "vlm_label": "car"
+ },
+ {
+  "sample_id": "6bc79261-0f65-46fe-a290-e7b627bf07ae",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "cat",
+  "frigate_score": 0.784141480922699,
+  "bbox": [
+   666.0,
+   1.0,
+   1155.0,
+   346.0
+  ],
+  "sam_class": "cat",
+  "vlm_label": "cat"
+ },
+ {
+  "sample_id": "6d82ddbe-91f4-45a7-8937-798380270bd2",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.7211402654647827,
+  "bbox": [
+   52.0,
+   376.0,
+   86.0,
+   458.00000000000006
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "6fecbe5a-ab0f-47a8-8614-433eaf601c72",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9099000096321106,
+  "bbox": [
+   644.0,
+   270.0,
+   728.0000000000001,
+   440.00000000000006
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "71f5d473-7e76-4ad1-bfad-f0405149226e",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "car",
+  "frigate_score": 0.8735461831092834,
+  "bbox": [
+   330.0,
+   308.0,
+   606.0,
+   403.0
+  ],
+  "sam_class": "car",
+  "vlm_label": "car"
+ },
+ {
+  "sample_id": "75e10a3a-7aec-4beb-93bd-a6d16f33b361",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9246951341629028,
+  "bbox": [
+   374.0,
+   313.0,
+   569.0,
+   716.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "770595a3-fb0b-4b72-a2db-7a1a95cea4ea",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.906201183795929,
+  "bbox": [
+   673.0,
+   295.0,
+   781.0,
+   583.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "78d3bd4f-e0eb-4e90-899d-1f8c9286ba99",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9025024175643921,
+  "bbox": [
+   687.0,
+   191.0,
+   1089.0,
+   716.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "7932ed0e-c833-4b40-8635-813244dc6a3e",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9135987758636475,
+  "bbox": [
+   681.0,
+   381.0,
+   920.0,
+   719.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "7949d1a1-be40-4463-aab8-b8d61828285d",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "car",
+  "frigate_score": 0.8877072930335999,
+  "bbox": [
+   406.0,
+   305.0,
+   646.0,
+   406.0
+  ],
+  "sam_class": "car",
+  "vlm_label": "car"
+ },
+ {
+  "sample_id": "79d6708d-2fb7-4edd-886c-4a7ddb0c3a51",
+  "status": "DROP",
+  "reason": "vlm_conditions",
+  "failing_conditions": [
+   "object_present"
+  ],
+  "frigate_label": "car",
+  "frigate_score": 0.7952377796173096,
+  "bbox": [
+   951.0,
+   304.0,
+   1056.0,
+   362.0
+  ],
+  "sam_class": "car",
+  "vlm_label": ""
+ },
+ {
+  "sample_id": "7a4a4c37-d96a-4124-8baf-39fca3711e8d",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "car",
+  "frigate_score": 0.7005941271781921,
+  "bbox": [
+   497.0,
+   306.0,
+   723.0000000000001,
+   389.0
+  ],
+  "sam_class": "car",
+  "vlm_label": "car"
+ },
+ {
+  "sample_id": "7ac0f76d-1a39-4637-b3f6-aa22e4bc5937",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9394902586936951,
+  "bbox": [
+   35.0,
+   311.0,
+   104.0,
+   489.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "7ac67b80-727d-4a85-a48c-5e06124cee9c",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.7954846024513245,
+  "bbox": [
+   1131.0,
+   0.0,
+   1279.0,
+   415.99999999999994
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "7d3a1a65-faf1-4fd2-b6ec-cffe12d7127a",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9218699932098389,
+  "bbox": [
+   315.0,
+   357.0,
+   360.0,
+   446.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "7d46838f-9460-42f8-abb0-001b4805c205",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.8655146360397339,
+  "bbox": [
+   262.0,
+   387.0,
+   420.0,
+   717.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "7dc4b5dd-4432-46a1-bfaa-6d1569b98838",
+  "status": "DROP",
+  "reason": "vlm_conditions",
+  "failing_conditions": [
+   "class_mismatch"
+  ],
+  "frigate_label": "person",
+  "frigate_score": 0.7211402654647827,
+  "bbox": [
+   309.0,
+   108.99999999999999,
+   376.99999999999994,
+   184.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "cat"
+ },
+ {
+  "sample_id": "7fd57a53-71d2-490b-a3f3-1f0c34a69f67",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9172975420951843,
+  "bbox": [
+   468.0,
+   310.0,
+   593.0,
+   599.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "806fcc63-ba8f-4a94-bdb7-5334811af0aa",
+  "status": "DROP",
+  "reason": "vlm_conditions",
+  "failing_conditions": [
+   "object_present",
+   "bbox_covers"
+  ],
+  "frigate_label": "person",
+  "frigate_score": 0.7285746932029724,
+  "bbox": [
+   1099.0,
+   43.0,
+   1129.0,
+   127.00000000000001
+  ],
+  "sam_class": "person",
+  "vlm_label": ""
+ },
+ {
+  "sample_id": "812b1875-757d-4621-9f6c-160b54a1ca8d",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9172975420951843,
+  "bbox": [
+   380.0,
+   341.0,
+   425.0,
+   446.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "813c8212-0379-43f0-88e2-6299129c26fb",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.8322256207466125,
+  "bbox": [
+   0.0,
+   391.99999999999994,
+   117.0,
+   584.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "81d35adb-97b9-4335-a4d4-804bd8069cb3",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "car",
+  "frigate_score": 0.9070011377334595,
+  "bbox": [
+   1007.0,
+   313.0,
+   1148.0,
+   377.0
+  ],
+  "sam_class": "car",
+  "vlm_label": "car"
+ },
+ {
+  "sample_id": "81e8bbe5-a629-49bd-9cf7-fee3356837e3",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "car",
+  "frigate_score": 0.8877072930335999,
+  "bbox": [
+   186.0,
+   255.0,
+   863.0000000000001,
+   505.99999999999994
+  ],
+  "sam_class": "car",
+  "vlm_label": "car"
+ },
+ {
+  "sample_id": "82b15a10-18a4-4d0e-b886-32e81e8ddcb1",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "cat",
+  "frigate_score": 0.8322256207466125,
+  "bbox": [
+   477.0,
+   0.0,
+   802.0,
+   294.0
+  ],
+  "sam_class": "cat",
+  "vlm_label": "cat"
+ },
+ {
+  "sample_id": "840fd339-dd65-4ea0-a534-f7a8d669f61d",
+  "status": "DROP",
+  "reason": "vlm_conditions",
+  "failing_conditions": [
+   "object_present",
+   "bbox_covers"
+  ],
+  "frigate_label": "car",
+  "frigate_score": 0.6953707337379456,
+  "bbox": [
+   744.0,
+   334.0,
+   827.0,
+   419.00000000000006
+  ],
+  "sam_class": "car",
+  "vlm_label": ""
+ },
+ {
+  "sample_id": "8424e32c-3239-43e4-8b61-130fe93317d9",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "car",
+  "frigate_score": 0.9394902586936951,
+  "bbox": [
+   306.0,
+   310.0,
+   473.0,
+   378.0
+  ],
+  "sam_class": "car",
+  "vlm_label": "car"
+ },
+ {
+  "sample_id": "8452899b-7769-4c73-82fc-7c9862feaef8",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.8958495259284973,
+  "bbox": [
+   316.0,
+   267.0,
+   428.0,
+   507.99999999999994
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "84749ebc-17a8-4af9-bc74-398b0ba8daa5",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "car",
+  "frigate_score": 0.8544182777404785,
+  "bbox": [
+   639.0,
+   313.0,
+   830.0,
+   391.00000000000006
+  ],
+  "sam_class": "car",
+  "vlm_label": "car"
+ },
+ {
+  "sample_id": "84af0909-9f49-4dbe-94df-8f13bb55879b",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9025024175643921,
+  "bbox": [
+   231.0,
+   311.0,
+   389.00000000000006,
+   674.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "87db3299-91ef-4f52-88f0-2da6d1c39f31",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9099000096321106,
+  "bbox": [
+   271.0,
+   217.0,
+   396.0,
+   479.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "895d0193-7c76-4851-a793-495e72226fd2",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "car",
+  "frigate_score": 0.8803097605705261,
+  "bbox": [
+   398.0,
+   307.0,
+   635.0,
+   400.0
+  ],
+  "sam_class": "car",
+  "vlm_label": "car"
+ },
+ {
+  "sample_id": "89f3713a-892a-45c5-99ef-1053f0c37211",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "cat",
+  "frigate_score": 0.8951048851013184,
+  "bbox": [
+   3.0,
+   16.0,
+   1182.0,
+   706.0
+  ],
+  "sam_class": "cat",
+  "vlm_label": "cat"
+ },
+ {
+  "sample_id": "8a03858b-fd6b-4cdf-8280-cbaf9d46b8ae",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.8951048851013184,
+  "bbox": [
+   492.0,
+   165.0,
+   583.0,
+   278.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "8acb1cf1-9f4d-42d0-bccd-de40ff44a78d",
+  "status": "DROP",
+  "reason": "vlm_conditions",
+  "failing_conditions": [
+   "object_present"
+  ],
+  "frigate_label": "person",
+  "frigate_score": 0.5055416226387024,
+  "bbox": [
+   862.0,
+   400.0,
+   910.0,
+   434.00000000000006
+  ],
+  "sam_class": "person",
+  "vlm_label": ""
+ },
+ {
+  "sample_id": "8dbe7a51-e238-443a-8236-11c5b5a642db",
+  "status": "DROP",
+  "reason": "vlm_conditions",
+  "failing_conditions": [
+   "object_present",
+   "bbox_covers"
+  ],
+  "frigate_label": "person",
+  "frigate_score": 0.7545952200889587,
+  "bbox": [
+   189.0,
+   330.0,
+   220.99999999999997,
+   380.0
+  ],
+  "sam_class": "person",
+  "vlm_label": ""
+ },
+ {
+  "sample_id": "8e155b90-d9d8-400d-9ab1-9ccdf253c104",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9172975420951843,
+  "bbox": [
+   117.0,
+   525.0,
+   184.0,
+   609.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "90e8a473-47d6-49d5-b2f9-1e0aa1bff56c",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.8655146360397339,
+  "bbox": [
+   15.0,
+   359.0,
+   229.0,
+   719.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "9232b090-46f0-425c-bb48-da8287f557fa",
+  "status": "DROP",
+  "reason": "vlm_conditions",
+  "failing_conditions": [
+   "object_present",
+   "bbox_covers"
+  ],
+  "frigate_label": "person",
+  "frigate_score": 0.8289395570755005,
+  "bbox": [
+   970.0,
+   231.00000000000003,
+   992.0,
+   273.00000000000006
+  ],
+  "sam_class": "person",
+  "vlm_label": ""
+ },
+ {
+  "sample_id": "94300048-0a4d-48bd-b6c1-bf690ed1152f",
+  "status": "DROP",
+  "reason": "vlm_conditions",
+  "failing_conditions": [
+   "object_present"
+  ],
+  "frigate_label": "car",
+  "frigate_score": 0.9394902586936951,
+  "bbox": [
+   208.0,
+   250.0,
+   550.0,
+   396.00000000000006
+  ],
+  "sam_class": "car",
+  "vlm_label": ""
+ },
+ {
+  "sample_id": "94ace457-fd85-49af-9752-04eff7b2440c",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9431890249252319,
+  "bbox": [
+   82.0,
+   401.0,
+   250.0,
+   718.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "95d89369-337a-4a40-a3f3-8de71db95069",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "cat",
+  "frigate_score": 0.7545512318611145,
+  "bbox": [
+   655.0,
+   3.0,
+   1113.0,
+   328.0
+  ],
+  "sam_class": "cat",
+  "vlm_label": "cat"
+ },
+ {
+  "sample_id": "97afe1f2-28fa-4d41-8d6b-d42870a7d3d5",
+  "status": "DROP",
+  "reason": "vlm_conditions",
+  "failing_conditions": [
+   "class_mismatch"
+  ],
+  "frigate_label": "person",
+  "frigate_score": 0.8140707015991211,
+  "bbox": [
+   692.0,
+   375.0,
+   727.0,
+   443.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "cat"
+ },
+ {
+  "sample_id": "97b5e01d-a538-43f2-b98c-4cb7651e3f05",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9099000096321106,
+  "bbox": [
+   807.0,
+   124.0,
+   868.0,
+   260.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "980e4e7a-8ce2-4af9-a0c9-fecf93c3390c",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9357914328575134,
+  "bbox": [
+   38.0,
+   224.0,
+   207.0,
+   591.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "98315ae9-e18a-4b97-ab7f-2008365b3620",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9070011377334595,
+  "bbox": [
+   861.0,
+   124.0,
+   901.9999999999999,
+   224.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "98d26b0d-a99b-4564-b0b8-a17d07d44c27",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "car",
+  "frigate_score": 0.8026353716850281,
+  "bbox": [
+   1140.0,
+   325.0,
+   1220.0,
+   379.0
+  ],
+  "sam_class": "car",
+  "vlm_label": "car"
+ },
+ {
+  "sample_id": "9c18b03e-9424-4bde-acdb-c412eae51dc7",
+  "status": "DROP",
+  "reason": "vlm_conditions",
+  "failing_conditions": [
+   "object_present",
+   "bbox_covers"
+  ],
+  "frigate_label": "person",
+  "frigate_score": 0.758312463760376,
+  "bbox": [
+   968.0,
+   397.0,
+   983.9999999999999,
+   456.00000000000006
+  ],
+  "sam_class": "person",
+  "vlm_label": ""
+ },
+ {
+  "sample_id": "9cc09c85-05af-4dea-be80-b66da667b5be",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9431890249252319,
+  "bbox": [
+   679.0,
+   352.0,
+   808.0000000000001,
+   656.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "9d8f11aa-b05a-4fa6-9b8e-4517cd9fa7fd",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.903283953666687,
+  "bbox": [
+   766.0,
+   340.0,
+   813.0,
+   436.99999999999994
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "9df18b6c-d2ed-4785-8d13-4ebe43a0bbbb",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "car",
+  "frigate_score": 0.9192239046096802,
+  "bbox": [
+   234.0,
+   265.0,
+   479.0,
+   382.0
+  ],
+  "sam_class": "car",
+  "vlm_label": "car"
+ },
+ {
+  "sample_id": "9e45d8f7-8619-4d7c-b412-7dde24b24368",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9431890249252319,
+  "bbox": [
+   205.0,
+   316.0,
+   313.0,
+   525.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "a001ba7d-5a6b-4342-acbe-c244e0bcae4a",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.8507195115089417,
+  "bbox": [
+   1016.0,
+   458.0,
+   1168.0,
+   717.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "a007fd96-b502-497b-a78a-6c64c83c6243",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9209963083267212,
+  "bbox": [
+   836.0,
+   118.0,
+   898.9999999999999,
+   240.00000000000003
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "a0959e37-32c6-464e-98b7-9dc3fe63cec6",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "car",
+  "frigate_score": 0.9025024175643921,
+  "bbox": [
+   233.0,
+   248.0,
+   542.0,
+   409.0
+  ],
+  "sam_class": "car",
+  "vlm_label": "car"
+ },
+ {
+  "sample_id": "a10cfa4e-b09c-4aa5-bb2b-30f6b1c99157",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9218699932098389,
+  "bbox": [
+   710.0,
+   166.0,
+   802.0,
+   440.00000000000006
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "a15deadd-461c-4cd6-8b60-3d24e76621e7",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.8729121685028076,
+  "bbox": [
+   528.0,
+   357.0,
+   704.0,
+   714.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "a2342686-19f3-4f98-bbde-c7985df49deb",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "car",
+  "frigate_score": 0.8995667099952698,
+  "bbox": [
+   342.0,
+   326.0,
+   528.0,
+   417.99999999999994
+  ],
+  "sam_class": "car",
+  "vlm_label": "car"
+ },
+ {
+  "sample_id": "a2edd0d6-083d-403f-ad3a-9b8d25ed1fc3",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.8988036513328552,
+  "bbox": [
+   774.0,
+   346.0,
+   908.0000000000001,
+   717.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "a31f62c7-1db4-4576-8425-ac53855fb202",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.8137316703796387,
+  "bbox": [
+   122.0,
+   447.0,
+   273.0,
+   710.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "a42c4bbc-1f04-4865-a7fa-b8707f0a1a8d",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "car",
+  "frigate_score": 0.9478905200958252,
+  "bbox": [
+   360.0,
+   296.0,
+   580.0,
+   390.0
+  ],
+  "sam_class": "car",
+  "vlm_label": "car"
+ },
+ {
+  "sample_id": "a56ab818-eb98-48ea-8962-1830869c11cb",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "cat",
+  "frigate_score": 0.6657804846763611,
+  "bbox": [
+   23.0,
+   1.0,
+   993.9999999999999,
+   587.0
+  ],
+  "sam_class": "cat",
+  "vlm_label": "cat"
+ },
+ {
+  "sample_id": "a5fdc1c1-be29-470a-97a6-20c00d18597b",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "car",
+  "frigate_score": 0.9431890249252319,
+  "bbox": [
+   589.0,
+   325.0,
+   789.0,
+   397.0
+  ],
+  "sam_class": "car",
+  "vlm_label": "car"
+ },
+ {
+  "sample_id": "a7dbba5c-415e-4f85-99dd-5a77e2e4049d",
+  "status": "DROP",
+  "reason": "vlm_conditions",
+  "failing_conditions": [
+   "object_present",
+   "bbox_covers"
+  ],
+  "frigate_label": "person",
+  "frigate_score": 0.5984720587730408,
+  "bbox": [
+   377.0,
+   43.0,
+   389.00000000000006,
+   64.0
+  ],
+  "sam_class": "person",
+  "vlm_label": ""
+ },
+ {
+  "sample_id": "aa736030-fc17-4d6d-9ecc-27675a68c282",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.8735461831092834,
+  "bbox": [
+   824.0,
+   3.0,
+   858.0000000000001,
+   69.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "aacf6b76-0093-4eb4-8fe3-72e6906c3e05",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9070011377334595,
+  "bbox": [
+   697.0,
+   386.0,
+   876.0,
+   702.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "ab45c0bb-dbdc-4ae0-b8ce-953828a03ccb",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9320926666259766,
+  "bbox": [
+   700.0,
+   566.0,
+   787.0,
+   719.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "ac17f487-6333-45c1-8cce-5d4a46149e90",
+  "status": "DROP",
+  "reason": "vlm_conditions",
+  "failing_conditions": [
+   "object_present",
+   "bbox_covers"
+  ],
+  "frigate_label": "person",
+  "frigate_score": 0.758312463760376,
+  "bbox": [
+   360.0,
+   42.0,
+   371.0,
+   62.0
+  ],
+  "sam_class": "person",
+  "vlm_label": ""
+ },
+ {
+  "sample_id": "adf7fc9d-1d49-4d5d-9c27-3194ccfaded6",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.8809806108474731,
+  "bbox": [
+   305.0,
+   279.0,
+   411.0,
+   522.0000000000001
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "aeba666d-147f-4092-8681-5770cb41d939",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.8877072930335999,
+  "bbox": [
+   175.0,
+   267.0,
+   674.0,
+   580.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "aee1f592-de56-4eaa-9fc5-39573f34412b",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.8951048851013184,
+  "bbox": [
+   195.0,
+   399.0,
+   552.0,
+   719.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "aef7b9b3-3dcf-4f25-98b0-651e0803aa04",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9431890249252319,
+  "bbox": [
+   119.0,
+   140.0,
+   200.0,
+   315.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "b0230006-cca4-4c3a-9eb0-09d27065afa0",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "car",
+  "frigate_score": 0.6988369226455688,
+  "bbox": [
+   296.0,
+   288.0,
+   488.0,
+   379.0
+  ],
+  "sam_class": "car",
+  "vlm_label": "car"
+ },
+ {
+  "sample_id": "b351e892-1d67-4cbe-968a-09f16971c055",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.8661117553710938,
+  "bbox": [
+   605.0,
+   192.0,
+   646.0,
+   273.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "b8f128b8-90da-4181-b7f0-6f6b3c9d81c2",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.8692134022712708,
+  "bbox": [
+   337.0,
+   1.0,
+   582.0,
+   307.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "ba70abe9-1e3c-4b0a-8bc8-8af4cbac8f21",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.8958495259284973,
+  "bbox": [
+   149.0,
+   283.0,
+   261.0,
+   556.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "bc3149ee-90a4-4634-af28-2fee0489e57e",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9246951341629028,
+  "bbox": [
+   28.0,
+   189.0,
+   105.0,
+   358.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "bd463506-23ff-411d-bbf4-26ec44c0afe8",
+  "status": "DROP",
+  "reason": "vlm_conditions",
+  "failing_conditions": [
+   "object_present",
+   "bbox_covers"
+  ],
+  "frigate_label": "person",
+  "frigate_score": 0.7360091209411621,
+  "bbox": [
+   870.0,
+   399.0,
+   906.0,
+   434.00000000000006
+  ],
+  "sam_class": "person",
+  "vlm_label": ""
+ },
+ {
+  "sample_id": "be2b0b15-224d-4304-b90b-466127efb65c",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.861815869808197,
+  "bbox": [
+   460.0,
+   198.00000000000003,
+   537.0,
+   392.00000000000006
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "c03a6673-ad83-4632-a65f-9393c811a635",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.7768985033035278,
+  "bbox": [
+   718.0,
+   382.0,
+   752.0,
+   454.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "c60088bb-485f-4ef8-9943-320a1ae02851",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9255872368812561,
+  "bbox": [
+   582.0,
+   174.0,
+   625.0,
+   275.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "c81e75aa-ad37-4208-9ef3-16e1cf3f18d5",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9431890249252319,
+  "bbox": [
+   763.0,
+   303.0,
+   908.0,
+   690.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "c8bbcfcb-36dd-45a5-abba-65353e3f41c8",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9099000096321106,
+  "bbox": [
+   468.0,
+   358.0,
+   564.0,
+   503.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "c93c9a92-4a5e-4541-b9e0-ef225112db3b",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9330216646194458,
+  "bbox": [
+   755.0,
+   128.0,
+   815.0,
+   292.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "ca7f42ce-eb35-4855-8d00-646301d1d9c4",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9320926666259766,
+  "bbox": [
+   495.0,
+   322.0,
+   632.0,
+   538.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "cf35249a-6f02-4463-899c-032d34a3c1c5",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "car",
+  "frigate_score": 0.9099000096321106,
+  "bbox": [
+   633.0,
+   260.0,
+   1180.0,
+   484.00000000000006
+  ],
+  "sam_class": "car",
+  "vlm_label": "car"
+ },
+ {
+  "sample_id": "cf592e54-b74d-4317-97b9-4c649e2011a3",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "car",
+  "frigate_score": 0.8766109347343445,
+  "bbox": [
+   1141.0,
+   342.0,
+   1278.0,
+   418.99999999999994
+  ],
+  "sam_class": "car",
+  "vlm_label": "car"
+ },
+ {
+  "sample_id": "cf5b5b50-f5c8-47b5-9e73-67413f915f78",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.903283953666687,
+  "bbox": [
+   843.0,
+   341.0,
+   888.0,
+   427.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "cfe40a71-249a-4f3c-bc75-83a4c9bf826f",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.8438084721565247,
+  "bbox": [
+   544.0,
+   365.0,
+   573.0,
+   446.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "d1e4b18d-8c3f-49b2-82df-b414a923f54b",
+  "status": "DROP",
+  "reason": "vlm_conditions",
+  "failing_conditions": [
+   "object_present",
+   "bbox_covers"
+  ],
+  "frigate_label": "person",
+  "frigate_score": 0.5501482486724854,
+  "bbox": [
+   359.0,
+   42.0,
+   375.0,
+   62.99999999999999
+  ],
+  "sam_class": "person",
+  "vlm_label": ""
+ },
+ {
+  "sample_id": "d22b7137-926f-4d3b-9649-217b22b048a0",
+  "status": "DROP",
+  "reason": "vlm_conditions",
+  "failing_conditions": [
+   "bbox_covers",
+   "class_mismatch"
+  ],
+  "frigate_label": "person",
+  "frigate_score": 0.7694640755653381,
+  "bbox": [
+   1203.0,
+   28.0,
+   1220.0,
+   73.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "cat"
+ },
+ {
+  "sample_id": "d32e22bf-e941-4c0c-8ffd-4f809818ce89",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9070011377334595,
+  "bbox": [
+   539.0,
+   350.0,
+   575.0,
+   440.00000000000006
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "d478b681-7209-48ce-bdb5-c4cc37c5b80e",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.7657468914985657,
+  "bbox": [
+   717.0,
+   382.0,
+   752.0,
+   455.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "d517764c-0757-485e-b50c-437350ea3677",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "car",
+  "frigate_score": 0.8433219194412231,
+  "bbox": [
+   268.0,
+   307.0,
+   505.0,
+   392.99999999999994
+  ],
+  "sam_class": "car",
+  "vlm_label": "car"
+ },
+ {
+  "sample_id": "d5e76a30-50db-49c4-a66c-c0e5333ea963",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9431890249252319,
+  "bbox": [
+   155.0,
+   218.99999999999997,
+   246.0,
+   465.99999999999994
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "d6831fbf-2d86-452d-a943-8e54b095f6c1",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "car",
+  "frigate_score": 0.8655146360397339,
+  "bbox": [
+   577.0,
+   325.0,
+   752.0,
+   390.99999999999994
+  ],
+  "sam_class": "car",
+  "vlm_label": "car"
+ },
+ {
+  "sample_id": "d88d46df-3a63-42ec-94a4-17d2efbfdd98",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9431890249252319,
+  "bbox": [
+   439.0,
+   247.0,
+   679.0,
+   715.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "da289d0e-beb4-4f94-b036-ae6d485cd767",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9209963083267212,
+  "bbox": [
+   110.0,
+   194.0,
+   261.0,
+   509.99999999999994
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "da4c2ae9-8a68-42f3-b533-d6af3d0a2402",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9144355654716492,
+  "bbox": [
+   47.0,
+   367.0,
+   83.0,
+   447.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "dbdada0e-2a88-4168-8117-82ff50e5a137",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9320926666259766,
+  "bbox": [
+   62.0,
+   244.0,
+   160.0,
+   500.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "deb284e6-4775-476e-82f5-1cede0a4960e",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9246951341629028,
+  "bbox": [
+   1017.0,
+   388.0,
+   1133.0,
+   524.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "deb6873a-a3a4-47ea-8814-6c0623b1f40f",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9025024175643921,
+  "bbox": [
+   240.0,
+   73.0,
+   361.0,
+   315.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "e099e467-2d6a-48f9-abf4-a711c217683b",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9320926666259766,
+  "bbox": [
+   663.0,
+   337.0,
+   778.9999999999999,
+   612.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "e131d3ec-7d9c-4640-a2f7-49ff36ceb2ad",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9431890249252319,
+  "bbox": [
+   252.0,
+   295.0,
+   464.0,
+   716.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "e2339f8a-8c6a-4d89-ab50-98ad61ceb32f",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9357914328575134,
+  "bbox": [
+   501.0,
+   128.0,
+   561.0,
+   239.00000000000003
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "e3568acb-dc3d-4235-b606-cb84b7ee9e77",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "car",
+  "frigate_score": 0.8690429329872131,
+  "bbox": [
+   305.0,
+   330.0,
+   481.0,
+   409.0
+  ],
+  "sam_class": "car",
+  "vlm_label": "car"
+ },
+ {
+  "sample_id": "e3b2b555-74e0-4942-951b-66baeaabf99c",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9320926666259766,
+  "bbox": [
+   866.0,
+   205.0,
+   918.0,
+   315.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "e3c4831a-2444-4aed-821f-3a42f14ef715",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.8661117553710938,
+  "bbox": [
+   335.0,
+   311.0,
+   452.0,
+   520.0000000000001
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "e41f5b08-8c8b-4d6e-8b1d-7bb7ada466cf",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "car",
+  "frigate_score": 0.9255872368812561,
+  "bbox": [
+   1163.0,
+   315.0,
+   1240.0,
+   357.0
+  ],
+  "sam_class": "car",
+  "vlm_label": "car"
+ },
+ {
+  "sample_id": "e4b39f0a-ba90-45c0-8bc2-a9cf3b0aa971",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.6914024949073792,
+  "bbox": [
+   716.0,
+   383.0,
+   751.9999999999999,
+   456.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "e4e6578b-f5f7-4d04-a31d-fd2fb3d57dda",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.8772634267807007,
+  "bbox": [
+   468.0,
+   108.0,
+   500.0,
+   187.99999999999997
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "e6385900-a913-4aa0-8ba8-3d9a74eefe8f",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.8803097605705261,
+  "bbox": [
+   849.0,
+   274.0,
+   1090.0,
+   703.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "e7ccc1d1-fa0d-4be1-8a62-9276890074bc",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9431890249252319,
+  "bbox": [
+   602.0,
+   143.0,
+   645.0,
+   252.99999999999997
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "e8ef3a18-2deb-49c3-b75d-d10ac8523315",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9135987758636475,
+  "bbox": [
+   478.0,
+   0.0,
+   584.0,
+   246.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "e92ddf27-884f-4265-a0b3-2fa159d0ee75",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.8475256562232971,
+  "bbox": [
+   422.0,
+   318.0,
+   450.0,
+   390.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "e98565f9-614a-45de-bc57-858236a4c1a6",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9246951341629028,
+  "bbox": [
+   543.0,
+   150.0,
+   743.0,
+   551.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "e9adb115-6bfb-4da6-b6b0-982e3172a8e9",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.7952377796173096,
+  "bbox": [
+   633.0,
+   392.99999999999994,
+   762.0,
+   672.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "e9bf3678-430c-4606-89e5-172fd18b16f9",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "cat",
+  "frigate_score": 0.5986825227737427,
+  "bbox": [
+   531.0,
+   1.0,
+   1278.0,
+   221.0
+  ],
+  "sam_class": "cat",
+  "vlm_label": "cat"
+ },
+ {
+  "sample_id": "ea077888-098d-45e9-911a-89a7333119d3",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.8951048851013184,
+  "bbox": [
+   290.0,
+   190.0,
+   381.0,
+   354.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "ea655fd8-70c3-467c-a420-a6a7584c7bc6",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "car",
+  "frigate_score": 0.8177879452705383,
+  "bbox": [
+   786.0,
+   308.0,
+   991.0,
+   383.0
+  ],
+  "sam_class": "car",
+  "vlm_label": "car"
+ },
+ {
+  "sample_id": "eb93b88e-2e79-4afd-abf5-13544b577e3a",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9431890249252319,
+  "bbox": [
+   427.0,
+   328.0,
+   470.0,
+   407.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "ebabae58-e5aa-4608-82f3-77a64bdb64c6",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.8772634267807007,
+  "bbox": [
+   356.0,
+   376.0,
+   388.00000000000006,
+   446.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "ec429554-90ab-4773-a15a-dc138a1b3a2c",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "car",
+  "frigate_score": 0.9070011377334595,
+  "bbox": [
+   1202.0,
+   322.0,
+   1272.0,
+   371.00000000000006
+  ],
+  "sam_class": "car",
+  "vlm_label": "car"
+ },
+ {
+  "sample_id": "ef16405a-6e53-4278-b218-445588ce4f15",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.8951048851013184,
+  "bbox": [
+   179.0,
+   273.0,
+   324.0,
+   689.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "ef608674-89e7-490f-935f-d38366c88b4c",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "car",
+  "frigate_score": 0.8581170439720154,
+  "bbox": [
+   310.0,
+   305.0,
+   523.0,
+   387.0
+  ],
+  "sam_class": "car",
+  "vlm_label": "car"
+ },
+ {
+  "sample_id": "f40bb51a-c9b1-4370-85fa-63a9b24b6985",
+  "status": "DROP",
+  "reason": "vlm_conditions",
+  "failing_conditions": [
+   "object_present",
+   "bbox_covers"
+  ],
+  "frigate_label": "person",
+  "frigate_score": 0.7174230217933655,
+  "bbox": [
+   378.0,
+   43.0,
+   389.0,
+   64.0
+  ],
+  "sam_class": "person",
+  "vlm_label": ""
+ },
+ {
+  "sample_id": "f59a36d2-500a-4e18-9ebf-990e1d583562",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.8363739848136902,
+  "bbox": [
+   471.0,
+   107.0,
+   509.0,
+   175.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "f60aaecd-7563-49a1-a3ca-9c38534af131",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9218699932098389,
+  "bbox": [
+   875.0,
+   257.0,
+   1029.0,
+   599.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "f60c1b64-cc93-4741-aae7-148860d5436e",
+  "status": "DROP",
+  "reason": "vlm_conditions",
+  "failing_conditions": [
+   "object_present",
+   "bbox_covers"
+  ],
+  "frigate_label": "person",
+  "frigate_score": 0.6765336394309998,
+  "bbox": [
+   330.0,
+   42.0,
+   341.0,
+   65.0
+  ],
+  "sam_class": "person",
+  "vlm_label": ""
+ },
+ {
+  "sample_id": "f6566832-547c-4f30-a4f2-844fff635eb6",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9431890249252319,
+  "bbox": [
+   821.0,
+   379.0,
+   1016.0,
+   718.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "f65c090f-d71c-473d-b9a8-f804a52504dd",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9431890249252319,
+  "bbox": [
+   850.0,
+   72.0,
+   935.0,
+   181.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "f9c263f8-a2a0-4d8f-ae35-d5c82ce2848f",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.858677327632904,
+  "bbox": [
+   83.0,
+   365.0,
+   106.00000000000001,
+   431.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "f9e6c6ed-50b4-48df-bb68-73492b47341e",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.8544182777404785,
+  "bbox": [
+   545.0,
+   460.99999999999994,
+   714.0,
+   718.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "fc5d1630-259f-4f3f-963e-f519ce29220d",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9209963083267212,
+  "bbox": [
+   876.0,
+   1.0,
+   1131.0,
+   401.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "fd18e7b6-3a31-4657-83ef-7b50e99f8655",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.8174304962158203,
+  "bbox": [
+   57.0,
+   248.0,
+   126.00000000000001,
+   438.00000000000006
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "fe247982-be66-4387-9af7-2ce02c03a17c",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "cat",
+  "frigate_score": 0.7952377796173096,
+  "bbox": [
+   995.0,
+   0.0,
+   1176.0,
+   210.0
+  ],
+  "sam_class": "cat",
+  "vlm_label": "cat"
+ },
+ {
+  "sample_id": "fe3bf8ab-bc14-4fd0-9eed-de339e37592e",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "person",
+  "frigate_score": 0.9246951341629028,
+  "bbox": [
+   273.0,
+   349.0,
+   571.0,
+   709.0
+  ],
+  "sam_class": "person",
+  "vlm_label": "person"
+ },
+ {
+  "sample_id": "fe585f76-871c-4a83-9b53-1d284c5d2a68",
+  "status": "KEEP",
+  "reason": null,
+  "failing_conditions": [],
+  "frigate_label": "car",
+  "frigate_score": 0.9431890249252319,
+  "bbox": [
+   8.0,
+   260.0,
+   690.0,
+   516.0
+  ],
+  "sam_class": "car",
+  "vlm_label": "car"
+ }
+]

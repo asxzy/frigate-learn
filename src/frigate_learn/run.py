@@ -2,7 +2,17 @@
 
 ``frigate-learn run`` executes the configured stages in order:
 
-    collect → verify → build → train → benchmark → gate → deploy
+    collect → collect-background → build → benchmark-before → train →
+    benchmark → gate → deploy
+
+The golden dataset is benchmarked **twice** around training: ``benchmark-before``
+scores the configured candidates on golden *before* fine-tuning starts (the
+baseline a human can refer to while the nightly training runs), and ``benchmark``
+re-runs golden *after* training including the freshly trained candidate so the
+gate has a before/after pair to compare. Both passes also score the
+background-only set (``evaluation.background_set``) so the gate can see
+detections on plain camera background, which the golden set — built from
+detection crops — can never show.
 
 Each stage registers a skip condition (missing data, missing ML deps, no new
 dataset, etc.) and reports ``executed | skipped | failed`` so a nightly cron can
@@ -22,13 +32,16 @@ from .logutil import debug, error, info
 
 PIPELINE = [
     "collect",
-    "verify",
+    "collect-background",
     "build",
+    "benchmark-before",
     "train",
     "benchmark",
     "gate",
     "deploy",
 ]
+
+BACKGROUND_RESULTS = "background-results.json"
 
 
 @dataclass
@@ -81,6 +94,7 @@ def run_pipeline(
     keep_going: bool = False,
     days: int | None = None,
     limit: int | None = None,
+    device: str | None = None,
 ) -> list[StepReport]:
     db.migrate()
     ordered = steps or _default_steps(config)
@@ -91,13 +105,15 @@ def run_pipeline(
     ordered = list(dict.fromkeys(ordered))  # dedupe, keep order
 
     ctx: dict = {"dry_run": dry_run, "version": None, "train": None,
-                 "benchmark": None, "gate": None}
+                 "benchmark_before": None, "benchmark": None, "gate": None,
+                 "train_device": device}
     reports: list[StepReport] = []
 
     handlers = {
         "collect": lambda: _step_collect(config, db, days, limit, ctx),
-        "verify": lambda: _step_verify(config, db, ctx),
+        "collect-background": lambda: _step_collect_background(config, db, days, limit, ctx),
         "build": lambda: _step_build(config, db, ctx),
+        "benchmark-before": lambda: _step_benchmark_before(config, db, ctx),
         "train": lambda: _step_train(config, db, ctx),
         "benchmark": lambda: _step_benchmark(config, db, ctx),
         "gate": lambda: _step_gate(config, db, ctx),
@@ -145,23 +161,50 @@ def _step_collect(
     )
 
 
-def _step_verify(config: AppConfig, db: Database, ctx: dict) -> StepReport:
-    if not config.vlm.enabled:
-        return StepReport(name="verify", status="skipped", message="vlm.enabled=false")
-    from .annotation.verifier import Verifier
+def _step_collect_background(
+    config: AppConfig, db: Database, days: int | None, limit: int | None, ctx: dict
+) -> StepReport:
+    """Mine object-free detector-shaped tiles for every camera.
 
-    verifier = Verifier(config, db)
-    summary = verifier.verify(record_job=False)
-    ctx["verify"] = summary
-    message = (
-        f"annotated={summary.annotated} failed={summary.failed} "
-        f"objects={summary.objects_written}"
+    The audit can only turn a detector *hit* into a hard negative, so a camera
+    whose plain background triggers a confident class keeps producing that
+    class out of nowhere. This stage is the other half of the loop: it mines
+    background crops from the same cameras and the dataset build writes them
+    as train-only empty labels.
+    """
+    from .collection.background import BackgroundMiner
+
+    settings = config.collection.background
+    if not settings.enabled:
+        return StepReport(
+            name="collect-background", status="skipped", message="background mining disabled"
+        )
+    window = days or settings.days
+    now = datetime.now(timezone.utc)
+    summary = BackgroundMiner(config, db).mine(
+        from_ts=(now - timedelta(days=window)).timestamp(),
+        to_ts=now.timestamp(),
+        limit=limit,
     )
+    ctx["collect_background"] = summary
     if summary.error:
-        return StepReport(name="verify", status="failed", message=summary.error)
-    if summary.failed and not summary.annotated:
-        return StepReport(name="verify", status="failed", message=message)
-    return StepReport(name="verify", status="executed", message=message)
+        return StepReport(
+            name="collect-background", status="failed", message=summary.error
+        )
+    if summary.stored == 0:
+        return StepReport(
+            name="collect-background",
+            status="skipped",
+            message=f"no new background tiles (frames={summary.frames} "
+            f"dup={summary.skipped_dup} overlap={summary.skipped_overlap})",
+        )
+    return StepReport(
+        name="collect-background",
+        status="executed",
+        message=f"stored={summary.stored} frames={summary.frames} "
+        f"skipped_overlap={summary.skipped_overlap} fail={summary.failures}",
+        data={"stored": summary.stored, "per_camera": summary.per_camera},
+    )
 
 
 def _step_build(config: AppConfig, db: Database, ctx: dict) -> StepReport:
@@ -169,13 +212,24 @@ def _step_build(config: AppConfig, db: Database, ctx: dict) -> StepReport:
 
     version = next_build_version(config)
     builder = DatasetBuilder(config, db)
-    summary = builder.build(version, verified_only=config.dataset.verified_only)
+    summary = builder.build(
+        version,
+        verified_only=config.dataset.verified_only,
+        audited_only=config.dataset.audited_only,
+        hard_negatives=config.dataset.hard_negatives,
+    )
     ctx["version"] = version
     return StepReport(
         name="build",
         status="executed",
-        message=f"version={version} total={summary.total} written={summary.images_written}",
-        data={"version": version, "written": summary.images_written},
+        message=f"version={version} total={summary.total} written={summary.images_written} "
+        f"hn={summary.hard_negatives} bg={summary.background_negatives}",
+        data={
+            "version": version,
+            "written": summary.images_written,
+            "hard_negatives": summary.hard_negatives,
+            "background_negatives": summary.background_negatives,
+        },
     )
 
 
@@ -187,7 +241,11 @@ def _step_train(config: AppConfig, db: Database, ctx: dict) -> StepReport:
 
     trainer = Trainer(config, db)
     result = trainer.train(
-        config.training.model, version, dry_run=ctx["dry_run"], tag="nightly"
+        config.training.model,
+        version,
+        dry_run=ctx["dry_run"],
+        tag="nightly",
+        device=ctx.get("train_device"),
     )
     ctx["train"] = result
     return StepReport(
@@ -197,11 +255,13 @@ def _step_train(config: AppConfig, db: Database, ctx: dict) -> StepReport:
     )
 
 
-def _step_benchmark(config: AppConfig, db: Database, ctx: dict) -> StepReport:
+def _run_golden_benchmark(
+    config: AppConfig, ctx: dict, *, out_rel: str, ctx_key: str, name: str
+) -> StepReport:
     try:
         from ultralytics import YOLO  # noqa: F401 (probe availability)
     except ImportError:
-        return StepReport(name="benchmark", status="skipped", message="ml extra not installed")
+        return StepReport(name=name, status="skipped", message="ml extra not installed")
     from .evaluation.backends import UltralyticsBackend
     from .evaluation.benchmark import (
         BenchmarkConfig,
@@ -214,13 +274,14 @@ def _step_benchmark(config: AppConfig, db: Database, ctx: dict) -> StepReport:
 
     golden_path = config.golden_dir() / config.evaluation.golden_dataset
     if not golden_path.is_dir():
-        return StepReport(name="benchmark", status="skipped", message=f"golden missing: {golden_path}")
+        return StepReport(name=name, status="skipped", message=f"golden missing: {golden_path}")
     golden = GoldenDataset.load(golden_path)
     examples = golden_to_examples(golden, config.classes)
     if not examples:
-        return StepReport(name="benchmark", status="skipped", message="golden has no examples")
+        return StepReport(name=name, status="skipped", message="golden has no examples")
 
     results = []
+    pairs: list[tuple[str, str]] = []
     for cand_name in config.evaluation.candidates:
         from .training.candidates import resolve as resolve_candidate
 
@@ -230,13 +291,17 @@ def _step_benchmark(config: AppConfig, db: Database, ctx: dict) -> StepReport:
             imgsz=config.training.image_size,
             device=ctx.get("device"),
         )
+        pairs.append((cand_name, spec.weights))
         results.append(
             benchmark_candidate(
                 backend,
                 examples,
                 version=config.evaluation.golden_dataset,
                 kind="golden",
-                config=BenchmarkConfig(classes=list(config.classes)),
+                config=BenchmarkConfig(
+                    classes=list(config.classes),
+                    confidence=config.evaluation.confidence,
+                ),
             )
         )
     trained = latest_trained_run(config)
@@ -248,23 +313,131 @@ def _step_benchmark(config: AppConfig, db: Database, ctx: dict) -> StepReport:
             device=ctx.get("device"),
             name=run_name,
         )
+        pairs.append((run_name, str(weights)))
         results.append(
             benchmark_candidate(
                 backend,
                 examples,
                 version=config.evaluation.golden_dataset,
                 kind="golden",
-                config=BenchmarkConfig(classes=list(config.classes)),
+                config=BenchmarkConfig(
+                    classes=list(config.classes),
+                    confidence=config.evaluation.confidence,
+                ),
             )
         )
-    out_path = config.resolve(config.data.root, "benchmark-results.json")
+    out_path = config.resolve(config.data.root, out_rel)
     results_to_json(results, out_path)
-    ctx["benchmark"] = results
+    ctx[ctx_key] = results
+    _run_background_benchmark(config, ctx, backends=pairs)
     summary = "; ".join(
         f"{r.name} mAP50={r.map50:.3f} lat={r.latency_ms:.0f}ms" for r in results
     )
-    return StepReport(name="benchmark", status="executed", message=summary,
+    return StepReport(name=name, status="executed", message=summary,
                       data={"results_path": str(out_path)})
+
+
+def _run_background_benchmark(
+    config: AppConfig,
+    ctx: dict,
+    *,
+    backends: list[tuple[str, str]] | None = None,
+) -> StepReport | None:
+    """Score the mined background set and write ``background-results.json``.
+
+    Skipped (never failed) when no set is configured, the directory is empty,
+    or the ml extra is missing, so the nightly run is unaffected until a set
+    exists.
+    """
+    root = config.background_set_dir()
+    if root is None:
+        return StepReport(
+            name="background-benchmark", status="skipped", message="no evaluation.background_set"
+        )
+    if not root.is_dir():
+        return StepReport(
+            name="background-benchmark", status="skipped", message=f"background set missing: {root}"
+        )
+    try:
+        from ultralytics import YOLO  # noqa: F401 (probe availability)
+    except ImportError:
+        return StepReport(
+            name="background-benchmark", status="skipped", message="ml extra not installed"
+        )
+    from .evaluation.background import (
+        BackgroundSet,
+        evaluate_background,
+        results_to_json as background_to_json,
+    )
+    from .evaluation.backends import UltralyticsBackend
+    from .evaluation.golden import GoldenDataset
+
+    bg_set = BackgroundSet.load(root)
+    if not len(bg_set):
+        return StepReport(
+            name="background-benchmark", status="skipped", message=f"background set empty: {root}"
+        )
+    golden_path = config.golden_dir() / config.evaluation.golden_dataset
+    golden = GoldenDataset.load(golden_path) if golden_path.is_dir() else None
+    if backends is None:
+        backends = _configured_backends(config, ctx)
+    metrics = []
+    for name, weights in backends:
+        backend = UltralyticsBackend(
+            weights, imgsz=config.training.image_size, device=ctx.get("device"), name=name
+        )
+        metrics.append(
+            evaluate_background(
+                backend,
+                bg_set,
+                conf_floor=config.evaluation.background_conf_floor,
+                golden=golden,
+                classes=list(config.classes),
+                recall_budget=config.evaluation.background_recall_budget,
+            )
+        )
+    out_path = config.resolve(config.data.root, BACKGROUND_RESULTS)
+    background_to_json(metrics, out_path)
+    ctx["background"] = metrics
+    worst = max(metrics, key=lambda m: m.fp_per_image)
+    return StepReport(
+        name="background-benchmark",
+        status="executed",
+        message=f"{worst.name} fp/image={worst.fp_per_image:.4f} "
+        f"images={worst.images} classes={','.join(sorted(worst.per_class)) or 'none'}",
+        data={"results_path": str(out_path), "fp_per_image": worst.fp_per_image},
+    )
+
+
+def _configured_backends(config: AppConfig, ctx: dict) -> list[tuple[str, str]]:
+    """Candidate weights for the background pass: the configured list plus the
+    latest trained run, mirroring the golden benchmark."""
+    from .evaluation.benchmark import latest_trained_run
+    from .training.candidates import resolve as resolve_candidate
+
+    pairs = [(name, resolve_candidate(name).weights) for name in config.evaluation.candidates]
+    trained = latest_trained_run(config)
+    if trained is not None and trained[0] not in {p[0] for p in pairs}:
+        pairs.append((trained[0], str(trained[1])))
+    return pairs
+
+
+def _step_benchmark_before(config: AppConfig, db: Database, ctx: dict) -> StepReport:
+    return _run_golden_benchmark(
+        config, ctx,
+        out_rel="benchmark-baseline.json",
+        ctx_key="benchmark_before",
+        name="benchmark-before",
+    )
+
+
+def _step_benchmark(config: AppConfig, db: Database, ctx: dict) -> StepReport:
+    return _run_golden_benchmark(
+        config, ctx,
+        out_rel="benchmark-results.json",
+        ctx_key="benchmark",
+        name="benchmark",
+    )
 
 
 def _step_gate(config: AppConfig, db: Database, ctx: dict) -> StepReport:
@@ -286,8 +459,11 @@ def _step_gate(config: AppConfig, db: Database, ctx: dict) -> StepReport:
     verdicts = []
     for result in results:
         ref = baseline if result.name != config.deployment.baseline else None
-        gate = evaluate_gate(result, config.deployment, ref)
-        record_deployment(config, db, result, gate, version=result.version)
+        background = _load_background(config, ctx, result.name)
+        gate = evaluate_gate(result, config.deployment, ref, background=background)
+        record_deployment(
+            config, db, result, gate, version=result.version, background=background
+        )
         verdicts.append(f"{result.name}={'PASS' if gate.passed else 'FAIL'}")
     ctx["gate"] = "; ".join(verdicts)
     return StepReport(
@@ -295,6 +471,37 @@ def _step_gate(config: AppConfig, db: Database, ctx: dict) -> StepReport:
         message=" | ".join(verdicts),
         data={"verdicts": verdicts},
     )
+
+
+def _load_background(config: AppConfig, ctx: dict, name: str | None = None):
+    """Background metrics for one candidate, matched by name.
+
+    Matching by name is the whole point: a verdict has to be judged against the
+    numbers measured for *that* model. Handing every candidate the best model's
+    result would pass models that hallucinate on their own background. A
+    single-entry file is accepted as-is so a one-model run still gates, and a
+    candidate with no entry returns None, which the gate reports as "not
+    measured" rather than as a pass.
+    """
+    from .evaluation.background import results_from_json
+
+    metrics = ctx.get("background")
+    if not metrics:
+        file = config.resolve(config.data.root, BACKGROUND_RESULTS)
+        if not file.is_file():
+            return None
+        try:
+            metrics = results_from_json(file)
+        except (OSError, ValueError):
+            return None
+    if not metrics:
+        return None
+    if name is None:
+        return min(metrics, key=lambda m: (round(m.fp_per_image, 6), m.total_detections))
+    for m in metrics:
+        if m.name == name:
+            return m
+    return metrics[0] if len(metrics) == 1 else None
 
 
 def _step_deploy(config: AppConfig, db: Database, ctx: dict) -> StepReport:

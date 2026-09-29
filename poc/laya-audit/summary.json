@@ -1,0 +1,633 @@
+{
+  "sample_count": 238,
+  "classes": [
+    "person",
+    "car",
+    "cat"
+  ],
+  "load": {
+    "seconds": 0.4,
+    "rss_mb": 983.0,
+    "weights_bytes": 846195880
+  },
+  "latency_benchmark": {
+    "n": 50,
+    "q_per_second": 27.3,
+    "p50_ms": 36.58,
+    "p95_ms": 38.16,
+    "min_ms": 32.75,
+    "max_ms": 40.11
+  },
+  "agent_cfg": {
+    "max_len": 512,
+    "head_max_len": 192,
+    "batch_size": 16,
+    "dtype": "mlx.core.float16",
+    "model": "aac6fef/laya-mlx"
+  },
+  "mlx_peak": {
+    "after_benchmark_mb": 863.1,
+    "final_mb": 1094.2
+  },
+  "phase_b_wall_s": 22.66,
+  "phase_b_decision": {
+    "ref_keep": 211,
+    "ref_drop": 27,
+    "confusion": {
+      "tp": 211,
+      "fp": 22,
+      "tn": 5,
+      "fn": 0
+    },
+    "accuracy": 0.9076,
+    "drop_recall": 0.1852,
+    "drop_precision": 1.0,
+    "false_drop_of_keep": 0.0,
+    "majority_baseline_accuracy": 0.8866
+  },
+  "phase_b_latency_ms": {
+    "n": 238,
+    "p50_ms": 95.0,
+    "p95_ms": 97.89,
+    "mean_ms": 95.13
+  },
+  "final_rss_mb": 1204.0,
+  "phase_a_descriptor": {
+    "phase_a_wall_s": 61.0,
+    "probe": {
+      "strong_person": {
+        "state": "crop 640x360 box [60,40,580,320] margins 0.09,0.11,0.09,0.11 area 0.65 aspect 1.9 score 0.92 luma 118/52 edge 38 flat 0.12 color 22",
+        "tokens": 353,
+        "object_present": 0.2551,
+        "box_covers": 0.8789,
+        "label": "empty",
+        "label_probs": {
+          "person": 0.019,
+          "car": 0.0216,
+          "cat": 0.0213,
+          "empty": 0.9381
+        },
+        "audit_decision": "keep"
+      },
+      "strong_car": {
+        "state": "crop 640x360 box [40,140,600,300] margins 0.06,0.39,0.06,0.17 area 0.5 aspect 2.7 score 0.9 luma 96/34 edge 30 flat 0.2 color 9",
+        "tokens": 353,
+        "object_present": 0.0904,
+        "box_covers": 0.8443,
+        "label": "empty",
+        "label_probs": {
+          "person": 0.0143,
+          "car": 0.0157,
+          "cat": 0.0168,
+          "empty": 0.9532
+        },
+        "audit_decision": "keep"
+      },
+      "empty_box": {
+        "state": "crop 640x360 box [280,150,380,230] margins 0.44,0.42,0.41,0.36 area 0.05 aspect 1.1 score 0.51 luma 42/6 edge 1.1 flat 0.96 color 2",
+        "tokens": 361,
+        "object_present": 0.128,
+        "box_covers": 0.8544,
+        "label": "empty",
+        "label_probs": {
+          "person": 0.027,
+          "car": 0.0304,
+          "cat": 0.0311,
+          "empty": 0.9116
+        },
+        "audit_decision": "keep"
+      },
+      "dark_shadow": {
+        "state": "crop 640x360 box [150,90,500,340] margins 0.23,0.25,0.22,0.06 area 0.48 aspect 1.4 score 0.85 luma 18/9 edge 2.6 flat 0.85 color 1",
+        "tokens": 361,
+        "object_present": 0.117,
+        "box_covers": 0.849,
+        "label": "empty",
+        "label_probs": {
+          "person": 0.0182,
+          "car": 0.021,
+          "cat": 0.021,
+          "empty": 0.9397
+        },
+        "audit_decision": "keep"
+      },
+      "identity_desc_person": {
+        "state": "crop 1280x720. The detector box covers a large bright region; a bipedal figure with arms and a head occupies most of the box.",
+        "tokens": 257,
+        "object_present": 0.819,
+        "box_covers": 0.657,
+        "label": "person",
+        "label_probs": {
+          "person": 0.8755,
+          "car": 0.026,
+          "cat": 0.0276,
+          "empty": 0.071
+        },
+        "audit_decision": "drop"
+      },
+      "identity_desc_car": {
+        "state": "crop 1280x720. The detector box covers a wide low region; four wheels, a windshield and metal panels fill the box.",
+        "tokens": 245,
+        "object_present": 0.788,
+        "box_covers": 0.5141,
+        "label": "car",
+        "label_probs": {
+          "person": 0.006,
+          "car": 0.9727,
+          "cat": 0.0056,
+          "empty": 0.0156
+        },
+        "audit_decision": "drop"
+      },
+      "identity_desc_cat": {
+        "state": "crop 1280x720. The detector box covers a small fur-covered animal with pointy ears, whiskers and a long tail.",
+        "tokens": 249,
+        "object_present": 0.7607,
+        "box_covers": 0.8899,
+        "label": "cat",
+        "label_probs": {
+          "person": 0.0462,
+          "car": 0.0422,
+          "cat": 0.7122,
+          "empty": 0.1994
+        },
+        "audit_decision": "drop"
+      }
+    },
+    "phase_a_tokens": {
+      "n": 238,
+      "p50_ms": 461,
+      "p95_ms": 473,
+      "mean_ms": 461.18
+    },
+    "phase_a_decision": {
+      "ref_keep": 211,
+      "ref_drop": 27,
+      "confusion": {
+        "tp": 5,
+        "fp": 1,
+        "tn": 26,
+        "fn": 206
+      },
+      "accuracy": 0.1303,
+      "drop_recall": 0.963,
+      "drop_precision": 0.1121,
+      "false_drop_of_keep": 0.976303317535545,
+      "majority_baseline_accuracy": 0.8866
+    },
+    "phase_a_latency_ms": {
+      "n": 238,
+      "p50_ms": 209.45,
+      "p95_ms": 301.96,
+      "mean_ms": 226.24
+    },
+    "phase_a_label_gt": {
+      "agreed_samples": 212,
+      "overall_accuracy": 0.0,
+      "per_class": {
+        "person": {
+          "n": 147,
+          "accuracy": 0.0
+        },
+        "car": {
+          "n": 45,
+          "accuracy": 0.0
+        },
+        "cat": {
+          "n": 20,
+          "accuracy": 0.0
+        }
+      }
+    },
+    "phase_a_label": {
+      "n": 238,
+      "laya_label_dist": {
+        "": 238
+      },
+      "sam_class_dist": {},
+      "agreement_with_sam": 0.0,
+      "agreement_with_vlm": 0.0,
+      "agreement_with_frigate": 0.0,
+      "empty_rate": 1.0,
+      "sam_majority_baseline_agreement": 0.7143
+    },
+    "phase_a_noul": {
+      "n": 238,
+      "ref_present": 217,
+      "laya_present": 169,
+      "tp": 159,
+      "fp": 10,
+      "fn": 58,
+      "tn": 11
+    },
+    "phase_a_triage": [
+      {
+        "threshold": 0.05,
+        "samples_skipped": 238,
+        "share_skipped": 1.0,
+        "ref_drops_caught": 27,
+        "ref_drop_recall": 1.0,
+        "false_skips_of_keep": 211
+      },
+      {
+        "threshold": 0.1,
+        "samples_skipped": 238,
+        "share_skipped": 1.0,
+        "ref_drops_caught": 27,
+        "ref_drop_recall": 1.0,
+        "false_skips_of_keep": 211
+      },
+      {
+        "threshold": 0.15,
+        "samples_skipped": 236,
+        "share_skipped": 0.992,
+        "ref_drops_caught": 27,
+        "ref_drop_recall": 1.0,
+        "false_skips_of_keep": 209
+      },
+      {
+        "threshold": 0.2,
+        "samples_skipped": 210,
+        "share_skipped": 0.882,
+        "ref_drops_caught": 25,
+        "ref_drop_recall": 0.926,
+        "false_skips_of_keep": 185
+      },
+      {
+        "threshold": 0.25,
+        "samples_skipped": 179,
+        "share_skipped": 0.752,
+        "ref_drops_caught": 19,
+        "ref_drop_recall": 0.704,
+        "false_skips_of_keep": 160
+      },
+      {
+        "threshold": 0.3,
+        "samples_skipped": 161,
+        "share_skipped": 0.676,
+        "ref_drops_caught": 15,
+        "ref_drop_recall": 0.556,
+        "false_skips_of_keep": 146
+      },
+      {
+        "threshold": 0.4,
+        "samples_skipped": 108,
+        "share_skipped": 0.454,
+        "ref_drops_caught": 12,
+        "ref_drop_recall": 0.444,
+        "false_skips_of_keep": 96
+      },
+      {
+        "threshold": 0.5,
+        "samples_skipped": 69,
+        "share_skipped": 0.29,
+        "ref_drops_caught": 12,
+        "ref_drop_recall": 0.444,
+        "false_skips_of_keep": 57
+      }
+    ]
+  },
+  "phase_a_numeric": {
+    "phase_a_wall_s": 64.68,
+    "probe": {
+      "strong_person": {
+        "state": "crop 640x360 box [60,40,580,320] margins 0.09,0.11,0.09,0.11 area 0.65 aspect 1.9 score 0.92 luma 118/52 edge 38 flat 0.12 color 22",
+        "tokens": 353,
+        "object_present": 0.2551,
+        "box_covers": 0.8789,
+        "label": "empty",
+        "label_probs": {
+          "person": 0.019,
+          "car": 0.0216,
+          "cat": 0.0213,
+          "empty": 0.9381
+        },
+        "audit_decision": "keep"
+      },
+      "strong_car": {
+        "state": "crop 640x360 box [40,140,600,300] margins 0.06,0.39,0.06,0.17 area 0.5 aspect 2.7 score 0.9 luma 96/34 edge 30 flat 0.2 color 9",
+        "tokens": 353,
+        "object_present": 0.0904,
+        "box_covers": 0.8443,
+        "label": "empty",
+        "label_probs": {
+          "person": 0.0143,
+          "car": 0.0157,
+          "cat": 0.0168,
+          "empty": 0.9532
+        },
+        "audit_decision": "keep"
+      },
+      "empty_box": {
+        "state": "crop 640x360 box [280,150,380,230] margins 0.44,0.42,0.41,0.36 area 0.05 aspect 1.1 score 0.51 luma 42/6 edge 1.1 flat 0.96 color 2",
+        "tokens": 361,
+        "object_present": 0.128,
+        "box_covers": 0.8544,
+        "label": "empty",
+        "label_probs": {
+          "person": 0.027,
+          "car": 0.0304,
+          "cat": 0.0311,
+          "empty": 0.9116
+        },
+        "audit_decision": "keep"
+      },
+      "dark_shadow": {
+        "state": "crop 640x360 box [150,90,500,340] margins 0.23,0.25,0.22,0.06 area 0.48 aspect 1.4 score 0.85 luma 18/9 edge 2.6 flat 0.85 color 1",
+        "tokens": 361,
+        "object_present": 0.117,
+        "box_covers": 0.849,
+        "label": "empty",
+        "label_probs": {
+          "person": 0.0182,
+          "car": 0.021,
+          "cat": 0.021,
+          "empty": 0.9397
+        },
+        "audit_decision": "keep"
+      }
+    },
+    "phase_a_tokens": {
+      "n": 238,
+      "p50_ms": 437,
+      "p95_ms": 445,
+      "mean_ms": 436.19
+    },
+    "phase_a_decision": {
+      "ref_keep": 211,
+      "ref_drop": 27,
+      "confusion": {
+        "tp": 110,
+        "fp": 11,
+        "tn": 16,
+        "fn": 101
+      },
+      "accuracy": 0.5294,
+      "drop_recall": 0.5926,
+      "drop_precision": 0.1368,
+      "false_drop_of_keep": 0.4786729857819905,
+      "majority_baseline_accuracy": 0.8866
+    },
+    "phase_a_latency_ms": {
+      "n": 238,
+      "p50_ms": 253.47,
+      "p95_ms": 320.07,
+      "mean_ms": 256.43
+    },
+    "phase_a_label_gt": {
+      "agreed_samples": 212,
+      "overall_accuracy": 0.0,
+      "per_class": {
+        "person": {
+          "n": 147,
+          "accuracy": 0.0
+        },
+        "car": {
+          "n": 45,
+          "accuracy": 0.0
+        },
+        "cat": {
+          "n": 20,
+          "accuracy": 0.0
+        }
+      }
+    },
+    "phase_a_label": {
+      "n": 238,
+      "laya_label_dist": {
+        "": 238
+      },
+      "sam_class_dist": {},
+      "agreement_with_sam": 0.0,
+      "agreement_with_vlm": 0.0,
+      "agreement_with_frigate": 0.0,
+      "empty_rate": 1.0,
+      "sam_majority_baseline_agreement": 0.7143
+    },
+    "phase_a_noul": {
+      "n": 238,
+      "ref_present": 217,
+      "laya_present": 0,
+      "tp": 0,
+      "fp": 0,
+      "fn": 217,
+      "tn": 21
+    },
+    "phase_a_triage": [
+      {
+        "threshold": 0.05,
+        "samples_skipped": 238,
+        "share_skipped": 1.0,
+        "ref_drops_caught": 27,
+        "ref_drop_recall": 1.0,
+        "false_skips_of_keep": 211
+      },
+      {
+        "threshold": 0.1,
+        "samples_skipped": 238,
+        "share_skipped": 1.0,
+        "ref_drops_caught": 27,
+        "ref_drop_recall": 1.0,
+        "false_skips_of_keep": 211
+      },
+      {
+        "threshold": 0.15,
+        "samples_skipped": 238,
+        "share_skipped": 1.0,
+        "ref_drops_caught": 27,
+        "ref_drop_recall": 1.0,
+        "false_skips_of_keep": 211
+      },
+      {
+        "threshold": 0.2,
+        "samples_skipped": 238,
+        "share_skipped": 1.0,
+        "ref_drops_caught": 27,
+        "ref_drop_recall": 1.0,
+        "false_skips_of_keep": 211
+      },
+      {
+        "threshold": 0.25,
+        "samples_skipped": 238,
+        "share_skipped": 1.0,
+        "ref_drops_caught": 27,
+        "ref_drop_recall": 1.0,
+        "false_skips_of_keep": 211
+      },
+      {
+        "threshold": 0.3,
+        "samples_skipped": 238,
+        "share_skipped": 1.0,
+        "ref_drops_caught": 27,
+        "ref_drop_recall": 1.0,
+        "false_skips_of_keep": 211
+      },
+      {
+        "threshold": 0.4,
+        "samples_skipped": 238,
+        "share_skipped": 1.0,
+        "ref_drops_caught": 27,
+        "ref_drop_recall": 1.0,
+        "false_skips_of_keep": 211
+      },
+      {
+        "threshold": 0.5,
+        "samples_skipped": 238,
+        "share_skipped": 1.0,
+        "ref_drops_caught": 27,
+        "ref_drop_recall": 1.0,
+        "false_skips_of_keep": 211
+      }
+    ]
+  },
+  "phase_a_verify_numeric": {
+    "phase_a_wall_s": 37.09,
+    "phase_a_tokens": {
+      "n": 238,
+      "p50_ms": 245,
+      "p95_ms": 248,
+      "mean_ms": 245.38
+    },
+    "phase_a_latency_ms": {
+      "n": 238,
+      "p50_ms": 139.86,
+      "p95_ms": 142.89,
+      "mean_ms": 140.06
+    },
+    "phase_a_decision": {
+      "ref_keep": 211,
+      "ref_drop": 27,
+      "confusion": {
+        "tp": 3,
+        "fp": 0,
+        "tn": 27,
+        "fn": 208
+      },
+      "accuracy": 0.1261,
+      "drop_recall": 1.0,
+      "drop_precision": 0.1149,
+      "false_drop_of_keep": 0.985781990521327,
+      "majority_baseline_accuracy": 0.8866
+    },
+    "phase_a_label_gt": {
+      "vs_ref_keep": {
+        "n_pos": 211,
+        "n_neg": 27,
+        "tp": 0,
+        "fp": 0,
+        "fn": 211,
+        "tn": 27,
+        "accuracy": 0.1134,
+        "recall": 0.0,
+        "precision": 0.0,
+        "pos_mean": 0.0569,
+        "neg_mean": 0.0501
+      },
+      "vs_ref_present": {
+        "n_pos": 217,
+        "n_neg": 21,
+        "tp": 0,
+        "fp": 0,
+        "fn": 217,
+        "tn": 21,
+        "accuracy": 0.0882,
+        "recall": 0.0,
+        "precision": 0.0,
+        "pos_mean": 0.0567,
+        "neg_mean": 0.0511
+      },
+      "per_class": {
+        "person": {
+          "n": 170,
+          "keep_accuracy": 0.1412,
+          "present_accuracy": 0.1059
+        },
+        "car": {
+          "n": 48,
+          "keep_accuracy": 0.0625,
+          "present_accuracy": 0.0625
+        },
+        "cat": {
+          "n": 20,
+          "keep_accuracy": 0.0,
+          "present_accuracy": 0.0
+        }
+      }
+    }
+  },
+  "phase_a_verify_descriptor": {
+    "phase_a_wall_s": 37.07,
+    "phase_a_tokens": {
+      "n": 238,
+      "p50_ms": 242,
+      "p95_ms": 248,
+      "mean_ms": 242.52
+    },
+    "phase_a_latency_ms": {
+      "n": 238,
+      "p50_ms": 139.97,
+      "p95_ms": 143.01,
+      "mean_ms": 140.09
+    },
+    "phase_a_decision": {
+      "ref_keep": 211,
+      "ref_drop": 27,
+      "confusion": {
+        "tp": 8,
+        "fp": 0,
+        "tn": 27,
+        "fn": 203
+      },
+      "accuracy": 0.1471,
+      "drop_recall": 1.0,
+      "drop_precision": 0.1174,
+      "false_drop_of_keep": 0.9620853080568721,
+      "majority_baseline_accuracy": 0.8866
+    },
+    "phase_a_label_gt": {
+      "vs_ref_keep": {
+        "n_pos": 211,
+        "n_neg": 27,
+        "tp": 0,
+        "fp": 0,
+        "fn": 211,
+        "tn": 27,
+        "accuracy": 0.1134,
+        "recall": 0.0,
+        "precision": 0.0,
+        "pos_mean": 0.0564,
+        "neg_mean": 0.0463
+      },
+      "vs_ref_present": {
+        "n_pos": 217,
+        "n_neg": 21,
+        "tp": 0,
+        "fp": 0,
+        "fn": 217,
+        "tn": 21,
+        "accuracy": 0.0882,
+        "recall": 0.0,
+        "precision": 0.0,
+        "pos_mean": 0.0562,
+        "neg_mean": 0.0459
+      },
+      "per_class": {
+        "person": {
+          "n": 170,
+          "keep_accuracy": 0.1412,
+          "present_accuracy": 0.1059
+        },
+        "car": {
+          "n": 48,
+          "keep_accuracy": 0.0625,
+          "present_accuracy": 0.0625
+        },
+        "cat": {
+          "n": 20,
+          "keep_accuracy": 0.0,
+          "present_accuracy": 0.0
+        }
+      }
+    }
+  }
+}

@@ -1,21 +1,27 @@
 """Per-sample audit pipeline + batch runner.
 
-For every Frigate object the pipeline:
+Two-stage auditor agreement protocol. For every Frigate object:
 
 1. loads the existing crop (never crops again, never loads full frames)
-2. runs SAM 3.1 (cached) to get mask, refined bbox and class hypothesis
+2. runs SAM 3.1 (cached) to get mask, refined bbox and its class read
 3. computes deterministic geometry metrics
 4. renders the full-overlay reconciliation image (cached, for humans)
-5. renders the blind VLM input (crop + Frigate box only, no labels) and
-   runs the VLM inspector on it (cached) — the VLM never sees the class
-6. aggregates: SAM vs VLM class agreement + geometry gates against the
-   Frigate bbox, then applies the one conservative rule (KEEP / DROP /
-   PENDING)
-7. writes provenance + optionally exports positives / hard negatives
+5. renders the reader input (crop + Frigate box only) and runs stage 1 of
+   the auditor protocol (cached): does the box contain the Frigate label,
+   and does it cover it? The question names the label; there is no
+   candidate list, so the protocol is independent of category count.
+6. when the stage-1 auditors do not all agree, runs stage 2 (cached):
+   the label-free presence question — is any object present at all?
+7. applies the decision engine's two-stage rule (KEEP / DROP /
+   PENDING): all-agree + geometry => KEEP; confirmed empty crop =>
+   DROP ``verified_false_positive`` (hard negative); anything else =>
+   DROP; VLM transport failures => PENDING.
+8. writes provenance + optionally exports positives / hard negatives
 
 ``--resume`` skips samples with a valid final decision; PENDING samples are
 reprocessed. Caches are invalidated when image content, class, bbox, model
-or pipeline version change.
+or pipeline version change; verdicts written by older reader schemas are
+detected as stale and re-read on the next ``--resume``.
 """
 
 from __future__ import annotations
@@ -27,10 +33,15 @@ from typing import Any
 import numpy as np
 from PIL import Image
 
-from . import cache
 from .. import logutil
+from . import cache
 from .adapter import DatasetAdapter
-from .decision import GeometryThresholds, decide_sample
+from .decision import (
+    REASON_VERIFIED_FALSE_POSITIVE,
+    GeometryThresholds,
+    decide_sample,
+    sam_agrees,
+)
 from .export import (
     build_provenance,
     sample_background_negative_box,
@@ -42,7 +53,7 @@ from .geometry import compute_geometry
 from .overrides import load_overrides
 from .render import render_reconciliation_image, render_vlm_input_image
 from .sam import SamTeacher, SamTeacherError, is_sam_available
-from .types import Decision, FrigateObject, SamResult, VlmResult
+from .types import Decision, FrigateObject, PresenceVerdict, SamResult, VlmResult
 from .vlm import VisualReconciler, VlmResultError, VlmTransportError
 
 
@@ -54,6 +65,7 @@ class PipelineAbort(RuntimeError):
 class PipelineOptions:
     limit: int | None = None
     classes: list[str] = field(default_factory=list)
+    ontology: list[str] | None = None
     sam_only: bool = False
     resume: bool = False
     max_consecutive_vlm_errors: int = 5
@@ -69,6 +81,8 @@ class AuditStats:
     vlm_calls: int = 0
     vlm_fail: int = 0
     vlm_transport: int = 0
+    presence_checks: int = 0
+    verified_false_positives: int = 0
     agreements: int = 0
     disagreements: int = 0
     accepted: int = 0
@@ -101,6 +115,8 @@ class AuditStats:
             "vlm_calls": self.vlm_calls,
             "vlm_fail": self.vlm_fail,
             "vlm_transport": self.vlm_transport,
+            "presence_checks": self.presence_checks,
+            "verified_false_positives": self.verified_false_positives,
             "agreements": self.agreements,
             "disagreements": self.disagreements,
             "accepted": accepted,
@@ -127,12 +143,16 @@ class AuditPipeline:
     negative_sampling_enabled: bool = False
     samples_per_crop: int = 0
 
+    _effective_ontology: list[str] | None = field(default=None, init=False)
+    _last_sample_id: str | None = field(default=None, init=False)
+
     def run(self, options: PipelineOptions | None = None) -> AuditStats:
         """Process the whole dataset; returns aggregated stats."""
         options = options or PipelineOptions()
         self.audit_root.mkdir(parents=True, exist_ok=True)
         self.training_root.mkdir(parents=True, exist_ok=True)
-        write_classes(self.training_root, self.adapter.ontology())
+        self._effective_ontology = self._apply_ontology_filter(options)
+        write_classes(self.training_root, self._ontology())
         stats = AuditStats()
         consecutive_vlm_errors = 0
         processed_count = 0
@@ -187,11 +207,17 @@ class AuditPipeline:
             cached_skipped=stats.cached_skipped,
             sam_fail=stats.sam_fail,
             vlm_fail=stats.vlm_fail,
+            presence_checks=stats.presence_checks,
+            verified_false_positives=stats.verified_false_positives,
             acceptance_rate=round(rate, 4),
         )
         return stats
 
-    _last_sample_id: str | None = field(default=None, init=False)
+    def _apply_ontology_filter(self, options: PipelineOptions) -> list[str] | None:
+        if not options.ontology:
+            return None
+        full = list(self.adapter.ontology())
+        return [label for label in full if label in options.ontology]
 
     def _apply_override(
         self,
@@ -262,62 +288,84 @@ class AuditPipeline:
             crop, obj, sample_dir, expected_hash, sam_key, sam_only=options.sam_only
         )
         class_stats["processed"] += 1
+
+        presence: PresenceVerdict | None = None
+        presence_error: str | None = None
+        vlm_result: VlmResult | None = None
+        vlm_error: str | None = None
+        error_kind: str | None = None
+        geometry = None
+
         if sam_result is None:
             stats.sam_fail += 1
             class_stats["sam_fail"] += 1
-            decision = decide_sample(None, None, None, obj.class_name)
-            decision, override_meta = self._apply_override(
-                decision, overrides.get(obj.sample_id)
-            )
-            error_kind = getattr(sam_error, "kind", "run") if sam_error is not None else None
-            provenance = build_provenance(
-                obj.sample_id, obj, expected_hash, None, None, None, "sam", decision,
-                error_kind=error_kind,
-            )
-            if override_meta:
-                provenance["override"] = override_meta
-            self._save_decision(sample_dir, expected_hash, sam_key, vlm_key, decision, provenance)
-            if decision.status == "KEEP":
-                stats.accepted += 1
-                class_stats["accepted"] += 1
-                return "accepted"
-            stats.dropped += 1
-            class_stats["dropped"] += 1
-            stats.disagreements += 1
-            return "dropped"
-
-        stats.sam_ok += 1
-        geometry = compute_geometry(obj.bbox, sam_result.bbox, sam_result.mask)
-        self._ensure_reconciliation(
-            crop, obj, sam_result, sample_dir, expected_hash, sam_key
-        )
-        if options.sam_only:
-            return "sam_only"
-
-        self._ensure_vlm_input(crop, obj, sample_dir, expected_hash, sam_key)
-        vlm_result, vlm_error = self._run_vlm(
-            sample_dir, expected_hash, vlm_key,
-        )
-        if vlm_result is None:
-            if vlm_error != "transport":
-                stats.vlm_fail += 1
-                class_stats["vlm_fail"] += 1
-            decision = decide_sample(
-                sam_result, None, geometry, obj.class_name,
-                gates=self.gates, vlm_error=vlm_error,
-                ontology=self._ontology(),
-            )
+            vlm_error = "sam"
+            error_kind = (sam_error.kind if sam_error is not None else "run")
+            if error_kind != "import":
+                self._ensure_vlm_input(
+                    crop, obj, sample_dir, expected_hash, sam_key,
+                )
+                presence, presence_error = self._run_presence(
+                    sample_dir, expected_hash, vlm_key,
+                )
+                if presence is not None:
+                    stats.vlm_calls += 1
+                    stats.presence_checks += 1
         else:
-            stats.vlm_calls += 1
-            decision = decide_sample(
-                sam_result, vlm_result, geometry, obj.class_name, gates=self.gates,
-                ontology=self._ontology(),
+            stats.sam_ok += 1
+            geometry = compute_geometry(obj.bbox, sam_result.bbox, sam_result.mask)
+            self._ensure_reconciliation(
+                crop, obj, sam_result, sample_dir, expected_hash, sam_key
             )
+            if options.sam_only:
+                return "sam_only"
+
+            self._ensure_vlm_input(crop, obj, sample_dir, expected_hash, sam_key)
+            vlm_result, vlm_error = self._run_vlm(
+                sample_dir, expected_hash, vlm_key, obj.class_name,
+            )
+            if vlm_result is None:
+                if vlm_error != "transport":
+                    stats.vlm_fail += 1
+                    class_stats["vlm_fail"] += 1
+            else:
+                stats.vlm_calls += 1
+                if not (
+                    sam_agrees(sam_result, obj.class_name)
+                    and vlm_result.all_conditions_met
+                ):
+                    presence, presence_error = self._run_presence(
+                        sample_dir, expected_hash, vlm_key,
+                    )
+                    if presence is not None:
+                        stats.vlm_calls += 1
+                        stats.presence_checks += 1
+
+        decision = decide_sample(
+            sam_result,
+            vlm_result,
+            presence,
+            geometry,
+            obj.class_name,
+            gates=self.gates,
+            vlm_error=vlm_error,
+            presence_error=presence_error,
+        )
         decision, override_meta = self._apply_override(
             decision, overrides.get(obj.sample_id)
         )
         provenance = build_provenance(
-            obj.sample_id, obj, expected_hash, sam_result, geometry, vlm_result, vlm_error, decision,
+            obj.sample_id,
+            obj,
+            expected_hash,
+            sam_result,
+            geometry,
+            vlm_result,
+            vlm_error,
+            decision,
+            error_kind=error_kind,
+            presence_result=presence,
+            presence_error=presence_error,
         )
         if override_meta:
             provenance["override"] = override_meta
@@ -343,18 +391,21 @@ class AuditPipeline:
         stats.dropped += 1
         stats.disagreements += 1
         class_stats["dropped"] += 1
+        if decision.reason == REASON_VERIFIED_FALSE_POSITIVE:
+            stats.verified_false_positives += 1
         if self.hard_negatives_enabled and self._is_hard_negative(decision):
             self._write_hard_negative(obj, crop, provenance)
             stats.hard_negatives_written += 1
         return "dropped"
 
     def _cached_vlm_stale(self, entry: dict) -> bool:
-        """Cached decisions from the old biased VLM schema are stale.
+        """Cached decisions from older reader schemas are stale.
 
-        Verdicts recorded before the VLM became blind (six self-confirming
-        booleans) cannot be reused: resume must re-inspect those samples so
-        every decision reflects the independent SAM vs VLM aggregation.
-        SAM-failure entries never reached the VLM and keep their own
+        Verdicts recorded under the old biased schema (six self-confirming
+        booleans told the expected class) or the blind-identification schema
+        (``class_label``) cannot be reused: resume must re-read those samples
+        under the two-stage agreement schema so every decision reflects it.
+        SAM-failure entries never reached the reader and keep their own
         staleness rule.
         """
         vlm_block = (entry.get("provenance") or {}).get("vlm") or {}
@@ -362,7 +413,10 @@ class AuditPipeline:
             return True
         if vlm_block.get("error") == "sam":
             return False
-        return "bbox_covers_object" not in vlm_block and "class_label" not in vlm_block
+        agree = vlm_block.get("agree") or {}
+        if not isinstance(agree, dict):
+            return True
+        return "label_agrees" not in agree and "box_covers_object" not in agree
 
     def _cached_sam_failure_stale(self, entry: dict) -> bool:
         """sam_failure is final only when the backend was really there.
@@ -386,6 +440,8 @@ class AuditPipeline:
         return is_sam_available()
 
     def _ontology(self) -> list[str]:
+        if self._effective_ontology is not None:
+            return list(self._effective_ontology)
         try:
             return list(self.adapter.ontology())
         except Exception:
@@ -445,18 +501,38 @@ class AuditPipeline:
         sample_dir: Path,
         expected_hash: str,
         vlm_key: str,
+        label: str,
     ) -> tuple[VlmResult | None, str | None]:
         cached = cache.load_vlm_cache(sample_dir, expected_hash, vlm_key)
         if cached is not None:
             return cached, None
         vlm_path = sample_dir / "vlm.png"
         try:
-            result = self.reconciler.reconcile(str(vlm_path), self._ontology())
+            result = self.reconciler.agree(str(vlm_path), label)
         except VlmTransportError:
             return None, "transport"
         except VlmResultError:
             return None, "malformed"
         cache.save_vlm_cache(sample_dir, expected_hash, vlm_key, result)
+        return result, None
+
+    def _run_presence(
+        self,
+        sample_dir: Path,
+        expected_hash: str,
+        vlm_key: str,
+    ) -> tuple[PresenceVerdict | None, str | None]:
+        cached = cache.load_presence_cache(sample_dir, expected_hash, vlm_key)
+        if cached is not None:
+            return cached, None
+        vlm_path = sample_dir / "vlm.png"
+        try:
+            result = self.reconciler.presence(str(vlm_path))
+        except VlmTransportError:
+            return None, "transport"
+        except VlmResultError:
+            return None, "malformed"
+        cache.save_presence_cache(sample_dir, expected_hash, vlm_key, result)
         return result, None
 
     def _save_decision(
@@ -494,6 +570,8 @@ class AuditPipeline:
             stats.disagreements += 1
             cs["processed"] += 1
             cs["dropped"] += 1
+            if decision.get("reason") == REASON_VERIFIED_FALSE_POSITIVE:
+                stats.verified_false_positives += 1
         else:
             stats.pending += 1
             cs["processed"] += 1
@@ -507,10 +585,8 @@ class AuditPipeline:
         sam_result: SamResult,
         provenance: dict[str, Any],
     ) -> None:
-        class_id = obj.class_id
-        if class_id is None:
-            ontology = self.adapter.ontology()
-            class_id = ontology.index(obj.class_name) if obj.class_name in ontology else None
+        ontology = self._ontology()
+        class_id = ontology.index(obj.class_name) if obj.class_name in ontology else None
         if class_id is None:
             return
         write_positive_sample(
@@ -519,7 +595,12 @@ class AuditPipeline:
         )
 
     def _is_hard_negative(self, decision: Decision) -> bool:
-        """A confirmed false positive: VLM says no object is present."""
+        """A confirmed false positive: stage 2 found no object present.
+
+        Only the ``verified_false_positive`` reason carries the
+        ``object_present`` failing condition; contradictory and unresolved
+        disagreements are never exported as negatives.
+        """
         return "object_present" in decision.failing_conditions
 
     def _write_hard_negative(
@@ -538,7 +619,14 @@ class AuditPipeline:
         sam_result: SamResult,
         provenance: dict[str, Any],
     ) -> int:
-        """Write optional in-crop random background negatives; returns count."""
+        """Write optional in-crop random background negatives; returns count.
+
+        The negative is the *sampled box*, not the whole crop. The crop was cut
+        around the audited object, so writing it with empty labels would tell
+        the model "this object is background" — the opposite of what a negative
+        is for. The sampled box weakly overlaps the object at most
+        (``max_iou``) and is object-free by construction.
+        """
         if not self.negative_sampling_enabled or self.samples_per_crop <= 0:
             return 0
         width, height = crop.size
@@ -548,16 +636,20 @@ class AuditPipeline:
                 width,
                 height,
                 sam_result.bbox,
-                int(expected_hash[:8], 16),
+                int(expected_hash[:8], 16) + i,
             )
             if box is None:
                 continue
             bg_prov = dict(provenance)
-            bg_prov["extra"] = {"background_box": box.to_list(), "index": i}
+            bg_prov["extra"] = {
+                "background_box": box.to_list(),
+                "source_crop_size": [width, height],
+                "index": i,
+            }
             write_hard_negative(
                 self.training_root,
                 f"{obj.sample_id}-bg{i}",
-                crop,
+                crop.crop((int(box.x1), int(box.y1), int(box.x2), int(box.y2))),
                 bg_prov,
                 kind="random_background",
             )
@@ -567,9 +659,6 @@ class AuditPipeline:
     @property
     def last_sample_id(self) -> str | None:
         return self._last_sample_id
-
-
-_SAM_FAILURE_REASON = "sam_failure"
 
 
 __all__ = [

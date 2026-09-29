@@ -27,6 +27,9 @@ class GroundTruth:
     box: Box
 
 
+METRICS_SCHEMA = 2
+
+
 @dataclass
 class ClassMetrics:
     precision: float = 0.0
@@ -34,6 +37,8 @@ class ClassMetrics:
     ap50: float = 0.0
     f1: float = 0.0
     count: int = 0
+    false_positives: int = 0
+    detected: int = 0
 
 
 @dataclass
@@ -51,6 +56,11 @@ class DetectionMetrics:
     true_positives: int = 0
     false_positives: int = 0
     false_negatives: int = 0
+    # Accounting rules version. Schema 1 ignored every prediction of a class
+    # with no ground truth, which made background-only false positives
+    # invisible; schema 2 counts them. Stored in every metrics payload so a
+    # baseline written under a different schema is never compared silently.
+    metrics_schema: int = METRICS_SCHEMA
     # benchmark fields (filled by the P6 benchmark runner when available)
     latency_ms: float | None = None
     throughput_fps: float | None = None
@@ -62,6 +72,7 @@ class DetectionMetrics:
 
     def to_dict(self) -> dict:
         return {
+            "metrics_schema": self.metrics_schema,
             "precision": self.precision,
             "recall": self.recall,
             "f1": self.f1,
@@ -83,6 +94,8 @@ class DetectionMetrics:
                     "ap50": cm.ap50,
                     "f1": cm.f1,
                     "count": cm.count,
+                    "false_positives": cm.false_positives,
+                    "detected": cm.detected,
                 }
                 for label, cm in self.per_class.items()
             },
@@ -111,6 +124,7 @@ class DetectionMetrics:
             latency_ms=data.get("latency_ms"),
             throughput_fps=data.get("throughput_fps"),
             cpu_percent=data.get("cpu_percent"),
+            metrics_schema=int(data.get("metrics_schema", 1)),
         )
 
 
@@ -210,6 +224,12 @@ def evaluate(
     ``small_object_max_area`` is a *fraction of the frame*; boxes whose normalized
     area is below it count as small objects for ``small_object_recall``
     (0.0025 ~ COCO's "<32x32 px on a 640px frame").
+
+    A class with no ground truth still counts its predictions as false
+    positives (``metrics_schema`` 2) — a detector firing on empty background is
+    exactly the failure this metric exists to expose, and dropping those
+    predictions (the old schema 1 rule) hid it. Such a class is still excluded
+    from mAP, because AP is undefined without positives.
     """
     class_names = list(classes) if classes is not None else sorted(
         {p.label for p in predictions} | {g.label for g in ground_truth}
@@ -234,7 +254,10 @@ def evaluate(
         confs = [p.confidence for p in preds]
 
         if not truths:
-            per_class[label] = ClassMetrics(count=0)
+            # no ground truth for this class: every prediction is a false
+            # positive (background hallucinations), and AP stays undefined.
+            total_fp += len(preds)
+            per_class[label] = ClassMetrics(count=0, false_positives=len(preds), detected=len(preds))
             continue
 
         # mAP over all thresholds (fresh matching per threshold)
@@ -266,6 +289,8 @@ def evaluate(
             recall=r,
             ap50=_ap_from_curve(confs, [m >= 0 for m in matches]),
             f1=2 * p * r / (p + r) if (p + r) else 0.0,
+            false_positives=fp,
+            detected=len(preds),
         )
         per_class[label] = cm
         ap50s.append(cm.ap50)
@@ -291,6 +316,7 @@ def evaluate(
         true_positives=total_tp,
         false_positives=total_fp,
         false_negatives=total_fn,
+        metrics_schema=METRICS_SCHEMA,
     )
 
 
@@ -341,6 +367,7 @@ __all__ = [
     "GroundTruth",
     "ClassMetrics",
     "DetectionMetrics",
+    "METRICS_SCHEMA",
     "iou",
     "box_area",
     "evaluate",

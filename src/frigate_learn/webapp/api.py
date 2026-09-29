@@ -5,7 +5,6 @@ from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 
 from ..audit.overrides import OverrideError
-from ..inspect.triage import set_sample_quality, validate_quality
 from . import queries
 from .jobs import JobManager, JobRunningError
 from .serving import resolve_image, resolve_thumb
@@ -23,10 +22,6 @@ class AuditRunRequest(BaseModel):
     resume: bool = Field(default=True, strict=True)
     limit: int | None = Field(default=None, ge=1)
     sam_only: bool = Field(default=False, strict=True)
-
-
-class QualityRequest(BaseModel):
-    quality: str
 
 
 class AuditOverrideRequest(BaseModel):
@@ -54,10 +49,6 @@ def register_routes(app: FastAPI) -> None:
     @app.get("/api/deployments")
     def deployments() -> dict:
         return queries.deployments(db)
-
-    @app.get("/api/quality")
-    def quality() -> dict:
-        return queries.quality_counts(db)
 
     @app.get("/api/audit")
     def audit(
@@ -131,17 +122,25 @@ def register_routes(app: FastAPI) -> None:
     @app.get("/api/samples")
     def samples(
         status: str | None = None,
-        quality: str | None = None,
         camera: str | None = None,
         label: str | None = None,
         verified: int | None = None,
+        source: str | None = None,
         limit: int = 50,
         offset: int = 0,
     ) -> dict:
         return queries.samples(
-            db, status=status, quality=quality, camera=camera, label=label,
-            verified=verified, limit=limit, offset=offset,
+            db, status=status, camera=camera, label=label,
+            verified=verified, source=source, limit=limit, offset=offset,
         )
+
+    @app.get("/api/samples/sources")
+    def sample_sources() -> dict:
+        return queries.sample_sources(db)
+
+    @app.get("/api/background")
+    def background() -> dict:
+        return queries.background(config)
 
     @app.get("/api/samples/{sample_id}", response_model=None)
     def sample_detail(sample_id: str):
@@ -194,17 +193,6 @@ def register_routes(app: FastAPI) -> None:
         except ValueError as exc:
             return JSONResponse({"detail": str(exc)}, status_code=422)
         return JSONResponse({"job_id": job_id}, status_code=202)
-
-    @app.post("/api/samples/{sample_id}/quality")
-    async def sample_quality(sample_id: str, body: QualityRequest):
-        try:
-            validate_quality(body.quality)
-        except (ValueError, TypeError) as exc:
-            return JSONResponse({"detail": str(exc)}, status_code=400)
-        updated = set_sample_quality(config, db, sample_id, body.quality)
-        if not updated:
-            return JSONResponse({"detail": "unknown sample"}, status_code=404)
-        return queries.sample_detail(db, sample_id)
 
     @app.get("/images/{sample_id}", response_model=None)
     def serve_image(sample_id: str):

@@ -364,3 +364,118 @@ def test_compile_hailo_reports_stage_failure(tmp_path, monkeypatch):
 
     with pytest.raises(HailoCompileError, match="boom"):
         compile_hailo(onnx, tmp_path / "out", dry_run=False)
+
+def test_detector_config_omits_confidence_without_advice():
+    from frigate_learn.deploy.hailo import render_frigate_detector_config
+
+    snippet = render_frigate_detector_config("fl", "fl.hef", ["person"], 320)
+    assert "min_confidence" not in snippet
+    assert "min_score" not in snippet
+
+
+def test_detector_config_single_class_uses_detector_floor():
+    from frigate_learn.deploy.hailo import render_frigate_detector_config
+
+    snippet = render_frigate_detector_config("fl", "fl.hef", ["cat"], 320, min_confidence=0.4)
+    assert "    min_confidence: 0.40" in snippet
+    assert "min_score" not in snippet
+
+
+def test_detector_config_per_class_block_is_never_live_yaml():
+    from frigate_learn.deploy.hailo import render_frigate_detector_config
+
+    snippet = render_frigate_detector_config(
+        "fl", "fl.hef", ["cat"], 320, min_confidence=0.4, class_min_confidence={"cat": 0.4}
+    )
+    for line in snippet.splitlines():
+        if "min_score" in line:
+            assert line.lstrip().startswith("#")
+
+
+def test_detector_config_multiple_classes_render_commented_per_class():
+    from frigate_learn.deploy.hailo import render_frigate_detector_config
+
+    snippet = render_frigate_detector_config(
+        "fl", "fl.hef", ["person", "cat"], 320,
+        class_min_confidence={"cat": 0.4, "person": 0.6},
+    )
+    # no detector-wide floor: it would also gate the classes that need no help
+    assert "\n    min_confidence" not in snippet
+    assert "#       min_score: 0.40" in snippet
+    assert "#       min_score: 0.60" in snippet
+    for line in snippet.splitlines():
+        if "min_score" in line:
+            assert line.lstrip().startswith("#"), "uncommented key frigate-learn must not emit"
+
+
+def test_calibrated_min_confidence_reads_results_file(config, tmp_path):
+    from frigate_learn.deploy.hailo import calibrated_min_confidence
+    from frigate_learn.evaluation.background import (
+        BackgroundMetrics,
+        ThresholdAdvice,
+        results_to_json,
+    )
+
+    metrics = BackgroundMetrics(
+        name="yolov8s", version="background", images=10, conf_floor=0.05,
+        total_detections=3, per_class={"cat": 3},
+        thresholds={"cat": ThresholdAdvice("cat", 0.4, 3, 0.99, 0.98, 0.01, True)},
+    )
+    out = config.resolve(config.data.root, "background-results.json")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    results_to_json([metrics], out)
+    assert calibrated_min_confidence(config, "yolov8s") == {"cat": 0.4}
+
+
+def test_calibrated_min_confidence_ignores_out_of_budget(config, tmp_path):
+    from frigate_learn.deploy.hailo import calibrated_min_confidence
+    from frigate_learn.evaluation.background import (
+        BackgroundMetrics,
+        ThresholdAdvice,
+        results_to_json,
+    )
+
+    metrics = BackgroundMetrics(
+        name="yolov8s", version="background", images=10, conf_floor=0.05,
+        total_detections=3, per_class={"cat": 3},
+        thresholds={"cat": ThresholdAdvice("cat", 0.95, 3, 0.99, 0.10, 0.89, False)},
+    )
+    out = config.resolve(config.data.root, "background-results.json")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    results_to_json([metrics], out)
+    assert calibrated_min_confidence(config, "yolov8s") == {}
+
+
+def test_calibrated_min_confidence_without_file(config):
+    from frigate_learn.deploy.hailo import calibrated_min_confidence
+
+    assert calibrated_min_confidence(config, "yolov8s") == {}
+
+
+def test_export_onnx_uses_the_model_name_for_the_artifact(tmp_path, monkeypatch):
+    """The dry run writes `<model>.onnx`; a real run must write the same name or
+    the placeholder survives next to the real artifact and looks deployable."""
+    from pathlib import Path as _Path
+
+    weights = tmp_path / "best.pt"
+    weights.write_bytes(b"x")
+    produced = weights.with_suffix(".onnx")
+    produced.write_bytes(b"onnx-bytes")
+
+    class _YOLO:
+        def __init__(self, path):
+            self.path = path
+
+        def export(self, **kwargs):
+            assert produced.is_file()
+
+    monkeypatch.setitem(
+        __import__("sys").modules, "ultralytics", type("M", (), {"YOLO": _YOLO})
+    )
+    out = export_onnx(weights, tmp_path / "models", imgsz=320, name="yolov8s-v005")
+    assert out.name == "yolov8s-v005.onnx"
+    assert out.read_bytes() == b"onnx-bytes"
+    # without a name the weights' own stem is used, as before
+    plain = export_onnx(weights, tmp_path / "models2", imgsz=320)
+    assert plain.name == "best.onnx"
+    assert _Path(plain).is_file()
