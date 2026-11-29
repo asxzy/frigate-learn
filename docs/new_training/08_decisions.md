@@ -1176,3 +1176,11 @@ the right side of it: the pipeline's stated constraint is input-distribution
 fidelity, and augmentation that changes the input distribution is in tension with
 it. If mosaic turns out to help on `v022s`, it can be enabled explicitly with
 `mosaic: 1.0` and the schedule will still close it correctly.
+
+**This changes behaviour for every existing config.** A config that never mentions
+`mosaic` — including both production configs — used to run with mosaic at `1.0`
+and now runs with it at `0.0`. That is deliberate and it is a real change, not a
+default nobody will notice: for `v022s` it removes the one augmentation that most
+alters the input distribution. It is recorded here, asserted in
+`test_a_config_silent_about_mosaic_gets_it_off`, and must be stated in any release
+note rather than discovered by a metric moving.

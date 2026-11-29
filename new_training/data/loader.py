@@ -73,6 +73,7 @@ class MosaicSchedule:
     mosaic: float
     close_mosaic: int
     total_epochs: int | None
+    explicit: frozenset[str] = frozenset()
     applied: float | None = None
 
     def closes_at(self) -> int | None:
@@ -113,11 +114,7 @@ class MosaicSchedule:
         from copy import copy
 
         local = copy(self.hyp)
-        local.mosaic = target
-        if target <= 0.0:
-            local.mixup = 0.0
-            local.cutmix = 0.0
-            local.copy_paste = 0.0
+        _apply_composite_defaults(local, target, self.explicit)
         dataset.transforms = dataset.build_transforms(local)
         self.applied = target
         return target
@@ -203,6 +200,7 @@ def build_loaders(
         mosaic=DEFAULT_MOSAIC if mosaic is None else float(mosaic),
         close_mosaic=int(close_mosaic or 0),
         total_epochs=total_epochs,
+        explicit=frozenset(explicit),
     )
     _apply_composite_defaults(hyp, schedule.mosaic, explicit)
     names = _names_from(data_yaml)

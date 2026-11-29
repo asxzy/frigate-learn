@@ -243,6 +243,36 @@ class TestCompositeDefaults:
         cutmix = _find(bundle.train.dataset, "CutMix")
         assert cutmix and cutmix[0].p == 0.5
 
+    def test_an_explicit_composite_survives_a_schedule_rebuild(self, tmp_path: Path):
+        """The rebuild must not undo what the operator asked for.
+
+        `apply()` used to clear mixup/cutmix/copy_paste unconditionally, which
+        silently wiped an explicit `cutmix` at the first `set_epoch`. The earlier
+        test missed it by reading the transform before any rebuild ran.
+        """
+        root = _dataset(tmp_path / "ds")
+        index = build_sample_index(root)
+        bundle = build_loaders(
+            index,
+            data_yaml=yaml.safe_load((root / "dataset.yaml").read_text()),
+            imgsz=64,
+            batch=2,
+            workers=0,
+            seed=1,
+            sampling=SamplingConfig(),
+            augment_hyp={"cutmix": 0.5, "mosaic": 1.0},
+            mosaic=1.0,
+            close_mosaic=1,
+            total_epochs=3,
+        )
+        bundle.set_epoch(0)
+        cutmix = _find(bundle.train.dataset, "CutMix")
+        assert cutmix and cutmix[0].p == 0.5, "explicit cutmix lost at epoch 0"
+        bundle.set_epoch(2)
+        assert _mosaic_p(bundle.train.dataset) == 0.0
+        cutmix = _find(bundle.train.dataset, "CutMix")
+        assert cutmix and cutmix[0].p == 0.5, "explicit cutmix lost when mosaic closed"
+
 
 class TestConfigIsValidated:
     def test_close_mosaic_survives_filtering(self):
@@ -299,3 +329,47 @@ class TestTheOriginalBug:
         assert _mosaic_p(dataset) == 0.0
         bundle.set_epoch(3)
         assert _mosaic_p(dataset) == 0.0
+
+
+class TestBehaviourChangeIsDeliberate:
+    """A config that never mentioned mosaic used to run with it at 1.0.
+
+    That is a silent behaviour change for every existing config, so it is
+    asserted rather than left to chance: a future change that quietly restores
+    the ultralytics default will fail here and have to argue for itself.
+    """
+
+    def test_a_config_silent_about_mosaic_gets_it_off(self, tmp_path: Path):
+        root = _dataset(tmp_path / "ds")
+        index = build_sample_index(root)
+        bundle = build_loaders(
+            index,
+            data_yaml=yaml.safe_load((root / "dataset.yaml").read_text()),
+            imgsz=64,
+            batch=2,
+            workers=0,
+            seed=1,
+            sampling=SamplingConfig(),
+            augment_hyp={"cutmix": 0.3, "scale": 0.7},
+            total_epochs=12,
+        )
+        assert _mosaic_p(bundle.train.dataset) == 0.0
+        assert bundle.mosaic_schedule.closes_at() == 0
+
+    def test_an_opt_in_restores_mosaic(self, tmp_path: Path):
+        root = _dataset(tmp_path / "ds")
+        index = build_sample_index(root)
+        bundle = build_loaders(
+            index,
+            data_yaml=yaml.safe_load((root / "dataset.yaml").read_text()),
+            imgsz=64,
+            batch=2,
+            workers=0,
+            seed=1,
+            sampling=SamplingConfig(),
+            augment_hyp={"mosaic": 1.0},
+            mosaic=1.0,
+            close_mosaic=0,
+            total_epochs=12,
+        )
+        assert _mosaic_p(bundle.train.dataset) == 1.0
