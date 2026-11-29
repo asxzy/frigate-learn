@@ -601,6 +601,7 @@ class Trainer:
             scheduler_cfg=self.config.new.scheduler,
             lr0=self.config.lr0,
             lrf=self.config.lrf,
+            weight_decay=self.config.augment.get("weight_decay"),
             warmup_epochs=self._effective_warmup(),
             device=self._resolved_device,
             amp=bool(self.config.new.amp),

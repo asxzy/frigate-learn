@@ -958,3 +958,48 @@ integration test.
 **Not yet measured.** Whether turning mosaic off changes accuracy on `v022s`. The
 50-epoch run's curve was produced under mosaic-always-on, so its result is not a
 like-for-like baseline for the fixed pipeline. That comparison is the next run.
+
+---
+
+## KI-032 — `training.augment.weight_decay` never reached the optimizer
+
+**The bug.** `training.augment.weight_decay: 0.001` was filtered by
+`filter_augment`, written into `config_resolved.yaml`, and never passed to
+`build_optimizer`. The optimizer therefore used `DEFAULT_WEIGHT_DECAY = 5e-4` —
+half the configured value — while every run's resolved config said `0.001`.
+
+**Found by** chasing why the frozen class rows drifted in two runs and not a
+third. The three runs disagreed:
+
+| run | `lr0` | configured `weight_decay` | frozen-row drift |
+|---|---|---|---|
+| `v2-kd` | 0.001 | 0.001 | **0.000e+00** |
+| `trunk-sup12` | 0.01 | 0.001 | 1.83e-3 |
+| `trunk-nomosaic` | 0.01 | 0.001 | 2.81e-3 |
+
+The drift was not zero everywhere, which is what made the mask's apparent
+success in `v2-kd` look like proof it worked.
+
+**Why the rows drift at all.** AdamW applies *decoupled* weight decay to every
+parameter in the optimizer, whether or not its gradient is zero. The class mask
+zeroes the frozen rows' gradient by multiplying the BCE by 0 — a real zero
+tensor, not `None` — and PyTorch's AdamW skips only parameters whose `.grad is
+None`. So a "frozen" row shrinks by `lr * weight_decay` per step. Measured on the
+raw optimizer: `grad = None` gives drift `0.000e+00`, `grad = zeros` gives
+`3.0e-4` over 600 steps.
+
+**Fix.** Two parts:
+
+* `build_optimizer` now receives `self.config.augment.get("weight_decay")`, so the
+  configured value is used (KI-032 proper).
+* `_snapshot_masked_rows`/`_restore_masked_rows` snapshot the rows the mask
+  excludes and restore them after every optimizer step, making "the frozen rows
+  did not move" exact. Verified over 600 AdamW steps with zero gradient: masked
+  rows bit-identical, trainable rows still update.
+
+**Consequence for the retention claim.** The retention result stands — 0 classes
+lost in both 12-epoch runs — but the frozen rows were not perfectly frozen before
+this fix, and the measured difference between the two runs (92.7% vs 88.9% of the
+teacher's frozen-class firing counts) is consistent with this drift rather than
+with mosaic. That is why the deliverable is re-run under the fix rather than
+declared from the pre-fix numbers.
