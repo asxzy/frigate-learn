@@ -41,7 +41,8 @@ def _seed_sample(config, db, tmp_path, sample_id="s1"):
             Sample(
                 id=sample_id, camera="front", timestamp=100.0, event_id="e1",
                 frame_index=0, image_path=str(img), source="frigate",
-                frigate_label="person", status="collected", created_at=utcnow(),
+                frigate_label="person", status="collected",
+                image_domain="detector_region", created_at=utcnow(),
             )
         )
         s.flush()  # persist the sample before its FK-dependent annotation
@@ -355,7 +356,11 @@ def test_background_benchmark_writes_results(config, monkeypatch):
     metrics = BackgroundMetrics("yolov8n", "background", 2, 0.05, 1, {"cat": 1})
     monkeypatch.setattr(
         "frigate_learn.evaluation.backends.UltralyticsBackend",
-        lambda *a, **k: type("B", (), {"name": "yolov8n"})(),
+        lambda *a, **k: type(
+            "B",
+            (),
+            {"name": "yolov8n", "predict": lambda self, path, confidence=0.25: []},
+        )(),
     )
     seen = {}
 
@@ -411,5 +416,63 @@ def test_background_is_matched_per_candidate(config, db, monkeypatch):
     assert _load_background(config, ctx, "yolov8s-v005").name == "yolov8s-v005"
     assert _load_background(config, ctx, "never-scored") is None
     assert _load_background(config, ctx).name == "yolov8s-v005"
-    single = {"background": [results[1]]}
-    assert _load_background(config, single, "yolov8n").name == "yolov8s-v005"
+
+
+def test_background_is_never_reused_from_a_lone_result(config):
+    """A one-entry file must not become every candidate's measurement.
+
+    A lone ``yolov8s-v023`` entry was handed to unrelated candidates, so the gate
+    judged them on another model's background numbers instead of reporting "not
+    measured".
+    """
+    from frigate_learn.evaluation.background import BackgroundMetrics
+    from frigate_learn.run import _load_background
+
+    only = BackgroundMetrics(
+        name="yolov8s-v023", version="v023", images=10, conf_floor=0.05,
+        total_detections=15, per_class={"cat": 4},
+    )
+    ctx = {"background": [only]}
+    assert _load_background(config, ctx, "yolov8s-v023").name == "yolov8s-v023"
+    assert _load_background(config, ctx, "yolov8n") is None
+    assert _load_background(config, ctx, "yolov8s-v021") is None
+
+
+def test_degenerate_is_never_reused_from_a_lone_result(config):
+    """Same contract as the background loader: identity by name, never by count."""
+    from frigate_learn.evaluation.degenerate import DegenerateMetrics
+    from frigate_learn.run import _load_degenerate
+
+    only = DegenerateMetrics(
+        name="yolov8s-v023", version="", images=100, conf_floor=0.05,
+        total_detections=17, probe_set_id="abc123",
+    )
+    ctx = {"degenerate": [only]}
+    assert _load_degenerate(config, ctx, "yolov8s-v023").name == "yolov8s-v023"
+    assert _load_degenerate(config, ctx, "yolov8n") is None
+    assert _load_degenerate(config, ctx, "yolov8s-v021") is None
+
+
+def test_gate_stage_reports_unscored_candidate_as_not_measured(config, db, monkeypatch):
+    """A candidate missing from the results must fail loudly, not inherit numbers."""
+    from frigate_learn.evaluation.background import BackgroundMetrics
+    from frigate_learn.run import _step_gate
+
+    config.deployment.max_background_fp_per_image = 0.02
+    config.deployment.max_degenerate_detections = 0
+    ctx = {
+        "benchmark": [_result("yolov8n")],
+        "background": [
+            BackgroundMetrics(
+                name="yolov8s-v023", version="v023", images=10, conf_floor=0.05,
+                total_detections=15, per_class={"cat": 4},
+            )
+        ],
+        "degenerate": [],
+    }
+    monkeypatch.setattr(
+        "frigate_learn.evaluation.gate.record_deployment", lambda *a, **k: None
+    )
+    report = _step_gate(config, db, ctx)
+    assert report.status == "executed"
+    assert "yolov8n=FAIL" in report.message

@@ -8,6 +8,8 @@ A candidate passes only when it stays inside the deployment envelope:
 - CPU (when measured) <= ``max_cpu_percent``
 - background false positives <= ``max_background_fp_per_image`` and per class
   <= ``background_fp_by_class`` (absolute — see below)
+- degenerate-input detections <= ``max_degenerate_detections`` (absolute, default
+  not enforced)
 
 With no baseline (first deploy), the metric deltas are skipped and the gate is
 latency/CPU-only — a fresh model must at least fit the latency budget.
@@ -25,6 +27,12 @@ baseline, and a missing measurement is reported as such — never a silent pass.
 schema 2 (a class with no ground truth now counts its predictions as false
 positives). A baseline written under a different schema is not comparable, so
 the deltas are skipped and the reason is recorded.
+
+The degenerate check is the third absolute criterion and exists because both of
+the above were blind to the failure that actually shipped: the detector is handed
+a square region whose out-of-frame remainder Frigate fills black, golden contains
+only objects, and the background set is mined through the snapshot path which
+clips instead of padding. See ``evaluation.degenerate``.
 """
 
 from __future__ import annotations
@@ -45,6 +53,7 @@ from .metrics import METRICS_SCHEMA
 
 if TYPE_CHECKING:
     from .background import BackgroundMetrics
+    from .degenerate import DegenerateMetrics
 
 
 @dataclass
@@ -78,8 +87,10 @@ def _check_background(
         return [
             (
                 False,
-                "background set not measured: mine one with "
-                "`frigate-learn collect-background` and set evaluation.background_set",
+                "background set not measured for this candidate: run "
+                "`frigate-learn benchmark` so it is scored by name "
+                "(mine a set with `frigate-learn collect-background` if none "
+                "exists and set evaluation.background_set)",
             )
         ]
     out: list[tuple[bool, str]] = []
@@ -106,12 +117,76 @@ def _check_background(
     return out
 
 
+def _check_degenerate(
+    degenerate: "DegenerateMetrics | None",
+    limits: DeploymentSettings,
+    *,
+    expected_probe_set: str = "",
+) -> list[tuple[bool, str]]:
+    """Absolute degenerate-input criteria, independent of any baseline.
+
+    Every probe provably contains no object, so any detection is a defect --
+    typically the model scoring Frigate's black out-of-frame padding as an
+    object. The background set cannot detect this: it is mined through the
+    snapshot path, which clips at the frame edge instead of padding.
+
+    The probe family is rebuilt from an append-only background set, so a stored
+    result may have been measured on a *different* set of probes than the one in
+    use now. ``expected_probe_set`` is the current family's id; a result
+    measured on anything else is not comparable and fails loudly rather than
+    passing or failing on a yardstick that has since moved.
+    """
+    limit = limits.max_degenerate_detections
+    if limit is None:
+        return []
+    if degenerate is None:
+        return [
+            (
+                False,
+                "degenerate inputs not measured: run `frigate-learn benchmark` "
+                "(writes degenerate-results.json)",
+            )
+        ]
+    out: list[tuple[bool, str]] = []
+    measured = degenerate.probe_set_id
+    if expected_probe_set and measured != expected_probe_set:
+        out.append(
+            (
+                False,
+                "degenerate probe set changed since measurement "
+                f"(result set={measured or 'unrecorded'}, current set="
+                f"{expected_probe_set}): re-run `frigate-learn benchmark` so the "
+                "candidate is scored on the probes the gate is using",
+            )
+        )
+        return out
+    total = degenerate.total_detections
+    ok = total <= limit
+    out.append(
+        (
+            ok,
+            f"degenerate inputs {total} detections "
+            f"({'<=' if ok else '>'} limit {limit}) across {degenerate.images} probes",
+        )
+    )
+    if not ok:
+        for name, counts in degenerate.offending().items():
+            detail = ", ".join(f"{label}={count}" for label, count in sorted(counts.items()))
+            peak = max(
+                (degenerate.max_conf.get(label, 0.0) for label in counts), default=0.0
+            )
+            out.append((False, f"degenerate '{name}': {detail} (peak conf {peak:.3f})"))
+    return out
+
+
 def evaluate_gate(
     candidate: CandidateResult,
     limits: DeploymentSettings,
     baseline: CandidateResult | None = None,
     *,
     background: "BackgroundMetrics | None" = None,
+    degenerate: "DegenerateMetrics | None" = None,
+    expected_probe_set: str = "",
 ) -> GateResult:
     reasons: list[str] = []
     ok = True
@@ -140,6 +215,13 @@ def evaluate_gate(
             ok = False
 
     for passed, reason in _check_background(background, limits):
+        reasons.append(reason)
+        if not passed:
+            ok = False
+
+    for passed, reason in _check_degenerate(
+        degenerate, limits, expected_probe_set=expected_probe_set
+    ):
         reasons.append(reason)
         if not passed:
             ok = False
@@ -198,12 +280,15 @@ def record_deployment(
     version: str = "",
     deployed: bool = False,
     background: "BackgroundMetrics | None" = None,
+    degenerate: "DegenerateMetrics | None" = None,
 ) -> str:
     """Persist one evaluation + verdict into the ``deployments`` ledger."""
     deployment_id = str(uuid.uuid4())
     metrics_payload = result.metrics.to_dict()
     if background is not None:
         metrics_payload["background"] = background.to_dict()
+    if degenerate is not None:
+        metrics_payload["degenerate"] = degenerate.to_dict()
     with db.session() as session:
         session.add(
             Deployment(
@@ -256,7 +341,7 @@ def save_gate_results(results_path: Path, gate: GateResult) -> None:
 __all__ = [
     "GateResult",
     "evaluate_gate",
-    "record_deployment",
     "latest_deployment",
+    "record_deployment",
     "save_gate_results",
 ]

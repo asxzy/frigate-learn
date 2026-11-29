@@ -41,6 +41,10 @@ def audit_group() -> None:
               help="Only process this Frigate class (repeatable).")
 @click.option("--sam-only", is_flag=True, default=False,
               help="Run SAM only; do not call the VLM.")
+@click.option("--vlm-concurrency", type=int, default=None,
+              help="Parallel reader questions (default: config audit.vlm_concurrency).")
+@click.option("--per-label-limit", "per_label_limits", multiple=True,
+              help="Cap samples for a label, e.g. cat=200 (repeatable); priority order.")
 @click.option("--stats-json", is_flag=True, default=False,
               help="Print final stats as JSON instead of text.")
 @click.option("--no-hard-negatives", is_flag=True, default=False,
@@ -56,6 +60,8 @@ def run_cmd(
     sample_limit: int | None,
     class_filter: tuple[str, ...],
     sam_only: bool,
+    vlm_concurrency: int | None,
+    per_label_limits: tuple[str, ...],
     stats_json: bool,
     no_hard_negatives: bool,
     neg_samples: int | None,
@@ -63,6 +69,23 @@ def run_cmd(
     """Execute the full audit pipeline."""
     config = load_config(config_path)
     audit = config.audit
+    if vlm_concurrency is not None:
+        audit.vlm_concurrency = max(1, vlm_concurrency)
+    if per_label_limits:
+        caps = dict(audit.per_label_limit)
+        for item in per_label_limits:
+            if "=" not in item:
+                raise click.ClickException(
+                    f"--per-label-limit expects label=N, got {item!r}"
+                )
+            label, value = item.split("=", 1)
+            try:
+                caps[label.strip()] = max(0, int(value))
+            except ValueError as exc:
+                raise click.ClickException(
+                    f"--per-label-limit expects an integer, got {value!r}"
+                ) from exc
+        audit.per_label_limit = caps
 
     in_path = input_path or config.resolve(audit.input)
     out_path = output_path or config.resolve(audit.output)
@@ -84,7 +107,19 @@ def run_cmd(
     )
 
     try:
-        adapter = build_adapter(in_path, assume_crop=config.collection.region_crop)
+        adapter = build_adapter(in_path, assume_crop=config.collection.assume_crop)
+    except AuditRunError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    if len(adapter) == 0:
+        raise click.ClickException(
+            f"no auditable objects in {in_path}: the adapter for "
+            f"{type(adapter).__name__} yielded 0 samples. Check that "
+            "collection.image_domain names a crop domain and that the selected "
+            "annotation source actually has rows."
+        )
+
+    try:
         sam_teacher = build_sam_teacher(audit)
         reconciler = build_reconciler(audit)
         gates = build_gates(audit)
@@ -105,6 +140,7 @@ def run_cmd(
         training_root=trn_path,
         pipeline_version=audit.pipeline_version,
         gates=gates,
+        sam_grounding_ratio=audit.sam_grounding_ratio,
         hard_negatives_enabled=hn_enabled,
         negative_sampling_enabled=neg_enabled,
         samples_per_crop=neg_per_crop,
@@ -119,6 +155,8 @@ def run_cmd(
         sam_only=sam_only,
         resume=resume,
         max_consecutive_vlm_errors=audit.max_consecutive_vlm_errors,
+        vlm_concurrency=audit.vlm_concurrency,
+        per_label_limit=dict(audit.per_label_limit),
     )
 
     ledger = _ledger_db_path(config)

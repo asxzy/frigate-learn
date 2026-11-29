@@ -90,7 +90,7 @@ def _miner(config, db, client=None, **settings) -> BackgroundMiner:
 
 
 def _manifest(config) -> list[dict]:
-    path = config.background_dir() / "manifest.jsonl"
+    path = config.background_dir() / "mined.jsonl"
     if not path.is_file():
         return []
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
@@ -117,9 +117,9 @@ def test_overlaps_uses_half_open_intervals():
     assert _overlaps(tile, (0.0, 0.0, 10.0, 10.0))
 
 
-def test_mine_requires_region_crop(config, db):
-    config.collection.region_crop = False
-    with pytest.raises(ValueError, match="region_crop"):
+def test_mine_requires_a_cropped_image_domain(config, db):
+    config.collection.region_crop = False  # -> full_frame
+    with pytest.raises(ValueError, match="cropped image domain"):
         _miner(config, db).mine(from_ts=0)
 
 
@@ -144,6 +144,7 @@ def test_mine_stores_tiles_with_detector_shape(config, db):
     assert rows and {r.source for r in rows} == {"background"}
     assert {r.event_id for r in rows} == {None}
     assert {r.camera for r in rows} == {"cat_cam"}
+    assert {r.image_domain for r in rows} == {config.collection.image_domain}
     with Image.open(rows[0].image_path) as img:
         assert img.size == (320, 320)
 
@@ -473,3 +474,15 @@ def test_mine_live_dedups_an_unchanging_scene(config, db):
     second = _live_miner(config, db, client, max_per_camera=1).mine_live(cameras=["cat_cam"])
     assert second.stored == 0
     assert second.skipped_dup >= 1
+
+
+def test_mining_never_touches_the_frozen_eval_manifest(config, db):
+    config.collection.region_crop = True
+    eval_manifest = config.background_dir() / "manifest.jsonl"
+    eval_manifest.parent.mkdir(parents=True, exist_ok=True)
+    eval_manifest.write_text('{"sample_id": "frozen", "camera": "deck"}\n', encoding="utf-8")
+    client = LiveClient()
+    _live_miner(config, db, client, max_per_camera=1).mine_live(cameras=["cat_cam"])
+    assert eval_manifest.read_text(encoding="utf-8") == '{"sample_id": "frozen", "camera": "deck"}\n'
+    assert (config.background_dir() / "mined.jsonl").is_file()
+    assert len(_manifest(config)) == 1

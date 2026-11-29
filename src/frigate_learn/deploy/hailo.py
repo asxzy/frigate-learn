@@ -6,20 +6,29 @@ Turn a trained candidate into a deployable Frigate artifact:
     2. compile ONNX -> .hef with the Hailo Dataflow Compiler 3.x CLI:
 
            hailo parser onnx model.onnx --net-name <net> --hw-arch <arch> -y
-           hailo optimize <net>.har --hw-arch <arch> --calib-set-path calib.npy
+           hailo optimize <net>.har --hw-arch <arch> --calib-set-path calib.npy \
+               --model-script nms.alls
            hailo compiler <net>_optimized.har --hw-arch <arch> --output-dir .
 
         The conversion is fully host-side: no Hailo device is ever needed to
         produce the HEF (a device is only required to *run* it). The Dataflow
         Compiler only runs on x86-64 Linux, so on macOS the three stages run
         inside a docker image (``hailo.docker_image``, see
-        ``containers/hailo-dfc/`` and ``docs/hailo-deploy.md``). With ``-y`` the
-        DFC parser auto-detects ultralytics-style detection heads and appends
-        ``nms_postprocess`` to the stored model script, which ``optimize``
-        applies *before quantization* — the required placement for embedding
-        net-flow NMS metadata into the HEF. Injecting it only to
-        ``hailo compiler`` silently produces an external postprocess ONNX that
-        HailoRT 4.21 (Frigate's pinned runtime) ignores.
+        ``containers/hailo-dfc/`` and ``docs/hailo-deploy.md``).
+
+        The NMS is injected *explicitly*, as a ``--model-script`` at the
+        ``optimize`` stage — the placement where the script runs before
+        quantization and ``nms_metadata`` (engine ``cpu``) survives into the
+        final HEF. ``-y`` at ``parser`` only answers "yes" to that parser's
+        *recommendations* (a reparse, an end-node trim); it does not reliably
+        append ``nms_postprocess``, and a fine-tuned head needs none of its
+        prompts to mention NMS. Without the script the HEF compiles cleanly and
+        ships with raw tensor outputs, which Frigate's plugin reads as
+        ``np.zeros`` on every frame — no error, no events. Injecting the same
+        script at ``compiler`` instead produces an external postprocess ONNX
+        that HailoRT 4.21 (Frigate's pinned runtime) ignores, so it must not be
+        moved later in the pipeline. The compiled HEF is checked for the
+        embedded NMS and the build fails loudly when it is missing.
     3. write the model manifest + a ready-to-paste Frigate detector config snippet
     4. record the deployment row in SQLite
 
@@ -31,6 +40,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -46,6 +56,12 @@ from ..logutil import debug, info, warning
 
 HAILO_ARCH = "hailo8"  # Hailo-8 (the Frigate box); not "hailo8l" from its docs
 DEFAULT_CALIB_SAMPLES = 64
+NMS_MODEL_SCRIPT = "nms.alls"
+NMS_CONFIG_FILE = "nms_config.json"
+NMS_MARKERS = (b"HAILO_NET_FLOW_YOLOV8_NMS", b"_nms_postprocess")
+DEFAULT_NUM_CLASSES = 80
+DEFAULT_STRIDES = (8, 16, 32)
+HEAD_CONV_RE = re.compile(r"^/[^/]*/(cv[23])\.(\d+)/")
 
 
 class HailoCompilerMissing(RuntimeError):
@@ -151,6 +167,170 @@ def build_calibration_set(
     return out_npy
 
 
+# --- NMS model script ----------------------------------------------------
+
+
+def write_nms_model_script(
+    out_dir: Path,
+    *,
+    imgsz: int,
+    num_classes: int,
+    meta_arch: str = "yolov8",
+    regression_length: int = 16,
+    nms_scores_th: float = 0.001,
+    nms_iou_th: float = 0.7,
+    max_proposals_per_class: int = 100,
+    strides: Sequence[int] = (8, 16, 32),
+) -> Path:
+    """Write the ``nms.alls`` + ``nms_config.json`` pair handed to
+    ``hailo optimize --model-script``.
+
+    This is the only placement that embeds the detection-head NMS as net-flow
+    metadata in the HEF. The config describes the head the DFC must decode:
+    letterbox input size, the class count of the exported head (``output0`` is
+    ``4 + classes`` channels), DFL's ``regression_length``, and the per-stride
+    decoders. Empty ``reg_layer``/``cls_layer`` lets the DFC resolve the layers
+    itself, which is what the known-good reference pair does.
+    """
+    out_dir.mkdir(parents=True, exist_ok=True)
+    config = {
+        "nms_scores_th": nms_scores_th,
+        "nms_iou_th": nms_iou_th,
+        "image_dims": [imgsz, imgsz],
+        "max_proposals_per_class": max_proposals_per_class,
+        "classes": num_classes,
+        "regression_length": regression_length,
+        "background_removal": False,
+        "background_removal_index": 0,
+        "bbox_decoders": [
+            {
+                "name": f"bbox_decoder_{stride}",
+                "stride": stride,
+                "reg_layer": "",
+                "cls_layer": "",
+            }
+            for stride in strides
+        ],
+    }
+    config_path = out_dir / NMS_CONFIG_FILE
+    config_path.write_text(json.dumps(config, indent=4) + "\n", encoding="utf-8")
+    script_path = out_dir / NMS_MODEL_SCRIPT
+    script_path.write_text(
+        f'nms_postprocess("{NMS_CONFIG_FILE}", meta_arch={meta_arch})\n',
+        encoding="utf-8",
+    )
+    info(
+        "hailo nms model script written",
+        imgsz=imgsz,
+        classes=num_classes,
+        meta_arch=meta_arch,
+    )
+    return script_path
+
+
+def hef_embeds_nms(hef_path: Path) -> bool:
+    """Host-side acceptance check: does this HEF carry an embedded NMS?
+
+    Grepping the raw bytes for the net-flow marker (or the output-stream name
+    HailoRT exposes) is the documented proxy for the real check —
+    ``create_infer_model(hef).outputs`` listing exactly one
+    ``*_nms_postprocess`` stream — because it needs no Hailo device and no
+    HailoRT. A raw-tensor HEF matches neither marker.
+    """
+    data = hef_path.read_bytes()
+    return any(marker in data for marker in NMS_MARKERS)
+
+
+def _num_classes_from_onnx(onnx_path: Path) -> int | None:
+    """Class count of a YOLOv8-style head: ``output0`` is ``4 + classes``.
+
+    Returns ``None`` when the ONNX cannot be read (a placeholder file, no
+    ``onnx`` installed), so the caller can fall back explicitly.
+    """
+    try:
+        import onnx
+    except ImportError:
+        return None
+    try:
+        model = onnx.load(str(onnx_path))
+    except Exception:
+        return None
+    for output in model.graph.output:
+        dims = [dim.dim_value for dim in output.type.tensor_type.shape.dim]
+        if len(dims) == 3 and dims[1] and dims[1] > 4:
+            return int(dims[1] - 4)
+    return None
+
+
+def export_head_onnx(onnx_path: Path, out_path: Path | None = None) -> tuple[Path, list[int]] | None:
+    """Cut the graph at the Detect head's final ``cv2``/``cv3`` convs.
+
+    ``nms_postprocess`` decodes each stride's reg/cls conv pair, and it refuses
+    a graph whose tail is the head's decode/reshape path — the DFC error is
+    "expected conv but found depth_to_space layer". Extracting the six conv
+    outputs hands it exactly the tensors it wants; the outputs are renamed
+    ``box<stride>``/``cls<stride>`` the way the known-good reference build did.
+
+    Returns ``(path, strides)`` for the extracted model, or ``None`` when the
+    graph has no recognisable head, so the caller can parse the original.
+    """
+    try:
+        import onnx
+    except ImportError:
+        return None
+    try:
+        model = onnx.load(str(onnx_path))
+    except Exception:
+        return None
+
+    consumers: dict[str, list[onnx.NodeProto]] = {}
+    for node in model.graph.node:
+        for tensor in node.input:
+            consumers.setdefault(tensor, []).append(node)
+    heads: dict[tuple[str, int], str] = {}
+    for node in model.graph.node:
+        match = HEAD_CONV_RE.match(node.name or "")
+        if node.op_type != "Conv" or match is None or len(node.output) != 1:
+            continue
+        if any(other.op_type == "Conv" for other in consumers.get(node.output[0], [])):
+            continue
+        heads[(match.group(1), int(match.group(2)))] = node.output[0]
+    if not heads:
+        return None
+
+    roles = {branch for branch, _ in heads}
+    indices = sorted({index for _, index in heads})
+    if roles != {"cv2", "cv3"} or any((branch, index) not in heads for index in indices for branch in ("cv2", "cv3")):
+        raise HailoCompileError(
+            f"incomplete detection head in {onnx_path.name}: found {sorted(heads)}, "
+            "expected a cv2/cv3 conv pair per stride"
+        )
+    strides = [8 * (2 ** index) for index in indices]
+    outputs = [
+        (("box" if branch == "cv2" else "cls") + str(8 * (2 ** index)), heads[(branch, index)])
+        for index in indices
+        for branch in ("cv2", "cv3")
+    ]
+
+    destination = out_path or onnx_path.with_name(f"{onnx_path.stem}_headconv.onnx")
+    onnx.utils.extract_model(
+        str(onnx_path),
+        str(destination),
+        input_names=[tensor.name for tensor in model.graph.input],
+        output_names=[tensor for _, tensor in outputs],
+    )
+    extracted = onnx.load(str(destination))
+    rename = {tensor: name for name, tensor in outputs}
+    for node in extracted.graph.node:
+        node.output[:] = [rename.get(tensor, tensor) for tensor in node.output]
+        node.input[:] = [rename.get(tensor, tensor) for tensor in node.input]
+    for vi in extracted.graph.output:
+        vi.name = rename.get(vi.name, vi.name)
+    onnx.checker.check_model(extracted)
+    onnx.save(extracted, str(destination))
+    return destination, strides
+
+
 # --- compile -------------------------------------------------------------
 
 
@@ -254,12 +434,23 @@ def compile_hailo(
     calib_samples: int = DEFAULT_CALIB_SAMPLES,
     interactive: bool = False,
     imgsz: int | None = None,
+    num_classes: int | None = None,
+    meta_arch: str = "yolov8",
 ) -> Path:
     """Compile ONNX -> .hef with the Hailo Dataflow Compiler 3.x CLI.
 
     Native ``hailo`` on PATH is used when present (Linux); otherwise, when a
     ``docker_image`` is configured (macOS hosts), the DFC stages run in an
     amd64 container. No Hailo device is involved in any mode.
+
+    The graph is first cut at the Detect head's final convs
+    (:func:`export_head_onnx`) so the NMS optimizer sees conv outputs rather
+    than the head's decode path, and the detection-head NMS is injected at
+    ``optimize`` through a generated
+    ``nms.alls`` model script (see :func:`write_nms_model_script`) rather than
+    left to ``-y`` auto-detection, and the produced HEF is checked for the
+    embedded NMS (:func:`hef_embeds_nms`) so a raw-tensor build cannot be
+    shipped as a working model.
     """
     out_dir.mkdir(parents=True, exist_ok=True)
     hef = out_dir / f"{onnx_path.stem}.hef"
@@ -297,6 +488,29 @@ def compile_hailo(
     else:
         warning("no hailo.calib_images configured; quantization will use random calibration data")
 
+    if imgsz is None:
+        raise ValueError("imgsz is required: it is the NMS config's image_dims")
+    resolved_classes = num_classes if num_classes is not None else _num_classes_from_onnx(onnx_path)
+    if resolved_classes is None:
+        resolved_classes = DEFAULT_NUM_CLASSES
+        warning(
+            "could not read the head class count from the ONNX; assuming the COCO default",
+            onnx=onnx_path.name,
+            classes=resolved_classes,
+        )
+    head = export_head_onnx(onnx_local)
+    head_strides = DEFAULT_STRIDES
+    if head is None:
+        warning("no detect-head convs recognized; parsing the full graph", onnx=onnx_local.name)
+    else:
+        onnx_local, head_strides = head
+        info("hailo head convs extracted", onnx=onnx_local.name, strides=list(head_strides))
+
+    nms_script = write_nms_model_script(
+        staging, imgsz=imgsz, num_classes=resolved_classes, meta_arch=meta_arch,
+        strides=head_strides,
+    )
+
     net = onnx_path.stem
     stages: list[list[str]] = [
         [
@@ -311,6 +525,7 @@ def compile_hailo(
                 if calib_npy is not None
                 else ["--use-random-calib-set"]
             ),
+            "--model-script", nms_script.name,
             "--output-har-path", f"{net}_optimized.har",
         ],
         [
@@ -327,6 +542,14 @@ def compile_hailo(
 
     if not hef.exists():
         raise HailoCompileError(f"compiler produced no {hef.name} in {staging}")
+    if not hef_embeds_nms(hef):
+        raise HailoCompileError(
+            f"{hef.name} was compiled without the embedded NMS: its outputs are raw head "
+            f"tensors, which Frigate's Hailo plugin reads as zeros on every frame (no "
+            f"events, no error). The optimize stage must apply {nms_script.name}; check "
+            f"that --model-script reached `hailo optimize`."
+        )
+    info("hailo hef verified", hef=hef.name, nms=True, classes=resolved_classes, imgsz=imgsz)
     if calib_npy is None:
         warning("HEF compiled with random calibration data; accuracy is not trustworthy", hef=hef.name)
     return hef
@@ -339,27 +562,58 @@ def calibrated_min_confidence(
 
     Empty when no background set has been scored, or when nothing fired on it
     (no advice is better than a default that would cost recall). frigate-learn
-    never writes Frigate's config — this is rendered for a human to paste.
+    never writes Frigate's config — this is rendered for a human to paste. An
+    explicit ``hailo.class_min_confidence`` floor is merged on top of whatever
+    the calibration produced, including when it produced nothing: a stated
+    floor must not depend on a results file being present.
     """
     from ..evaluation.background import results_from_json
 
+    advice: dict[str, float] = {}
     path = config.resolve(config.data.root, "background-results.json")
-    if not path.is_file():
-        return {}
-    try:
-        results = results_from_json(path)
-    except (OSError, ValueError):
-        return {}
-    if not results:
-        return {}
-    named = [r for r in results if r.name == model_name]
-    chosen = named[0] if named else min(
-        results, key=lambda r: (round(r.fp_per_image, 6), r.total_detections)
+    if path.is_file():
+        try:
+            results = results_from_json(path)
+        except (OSError, ValueError):
+            results = []
+        if results:
+            named = [r for r in results if r.name == model_name]
+            chosen = named[0] if named else min(
+                results, key=lambda r: (round(r.fp_per_image, 6), r.total_detections)
+            )
+            advice = chosen.recommended_min_confidence()
+            if advice:
+                info(
+                    "deploy using calibrated confidence",
+                    model=model_name,
+                    classes=sorted(advice),
+                )
+    return _apply_confidence_override(config, advice)
+
+
+def _apply_confidence_override(
+    config: AppConfig, advice: dict[str, float]
+) -> dict[str, float]:
+    """Replace calibrated per-class floors with ``hailo.class_min_confidence``.
+
+    The calibration only knows what the mined background set showed, so an
+    operator who wants a stricter floor on one class (a static scene the
+    background set does not cover, a synthetic-noise probe) states it in config
+    instead of editing the manifest: the override is applied on top of the
+    measurement, never in place of it, and the manifest the deploy writes
+    records the merged floors.
+    """
+    override = config.hailo.class_min_confidence
+    if not override:
+        return advice
+    merged = dict(advice)
+    merged.update(override)
+    info(
+        "deploy confidence overridden",
+        classes=sorted(override),
+        floors={k: round(v, 3) for k, v in sorted(override.items())},
     )
-    advice = chosen.recommended_min_confidence()
-    if advice:
-        info("deploy using calibrated confidence", model=model_name, classes=sorted(advice))
-    return advice
+    return merged
 
 
 def render_frigate_detector_config(
@@ -373,13 +627,14 @@ def render_frigate_detector_config(
     """Frigate ``config.yml`` detector block for a compiled Hailo model.
 
     ``min_confidence`` is Frigate's detector-wide confidence floor
-    (``detectors.<name>.min_confidence``), emitted only when the calibration
-    produced advice for a single class — a floor wide enough for one class would
-    also raise it for every other class and cost real detections, so the caller
-    passes ``None`` in that case. Per-class advice is rendered as commented
-    ``objects:`` entries, because that is where Frigate gates a single class
-    (``objects.<name>.min_score``: anything below it is dropped as a false
-    positive), and because frigate-learn does not write Frigate's config.
+    (``detectors.<name>.min_confidence``), emitted only for a single-class
+    model — a floor wide enough for one class would also raise it for every
+    other class and cost real detections, so the caller passes ``None`` for a
+    multi-class model even when only one of its classes produced advice. That
+    advice is then rendered as commented ``objects:`` entries, because that is
+    where Frigate gates a single class (``objects.<name>.min_score``: anything
+    below it is dropped as a false positive), and because frigate-learn does not
+    write Frigate's config.
     """
     num_classes = len(classes)
     lines = [
@@ -530,6 +785,7 @@ def deploy(
                 Path(weights), models_dir, imgsz=imgsz, name=model_name
             )
             info("onnx export done", model=model_name, onnx=onnx_path.name)
+    model_classes = config.model_class_names()
     hef_path = compile_hailo(
         onnx_path,
         models_dir,
@@ -540,8 +796,9 @@ def deploy(
         calib_samples=calib_samples,
         interactive=interactive,
         imgsz=imgsz,
+        num_classes=len(model_classes),
+        meta_arch=config.hailo.nms_meta_arch,
     )
-    model_classes = config.model_class_names()
     advice = calibrated_min_confidence(config, model_name)
 
     manifest = models_dir / "manifest.json"
@@ -569,8 +826,8 @@ def deploy(
         hef_path.name,
         model_classes,
         imgsz=imgsz,
-        min_confidence=min(advice.values()) if len(advice) == 1 else None,
-        class_min_confidence=advice if len(advice) > 1 else None,
+        min_confidence=min(advice.values()) if advice and len(model_classes) == 1 else None,
+        class_min_confidence=advice if len(model_classes) > 1 else None,
     )
     (models_dir / "frigate-detector.yml").write_text(snippet, encoding="utf-8")
 
@@ -622,6 +879,9 @@ __all__ = [
     "calibrated_min_confidence",
     "compile_hailo",
     "deploy",
+    "export_head_onnx",
     "export_onnx",
+    "hef_embeds_nms",
     "render_frigate_detector_config",
+    "write_nms_model_script",
 ]

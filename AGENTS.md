@@ -133,7 +133,31 @@ sample.
   rides the same path. Gate limits
   `max_background_fp_per_image`/`background_fp_by_class` are absolute; a missing
   measurement fails loudly, never passes silently. `metrics_schema` guards
-  FP-rate deltas across schema changes.
+  FP-rate deltas across schema changes. Results are matched **by candidate name**
+  only: `_load_background`/`_load_degenerate` never fall back to a lone entry,
+  because that handed a single `yolov8s-v023` background result to unrelated
+  candidates and judged them on another model's numbers instead of reporting
+  "not measured".
+- **Degenerate probes carry an identity** (`evaluation/degenerate.py`). The
+  padding probes are rebuilt at evaluation time from `data/background/`, which is
+  append-only, so a tile mined later silently joins the probe pool and moves the
+  measurement underneath an already-scored candidate. Every
+  `DegenerateMetrics` records `probe_set_id` (hash of the probe membership) and
+  `gate` fails a result whose id differs from the family in use. This was a real
+  defect, not a hypothetical: 17 tiles were appended on 2026-10-07, 11 landed in
+  the probe pool, and the stored `0 detections` for v012/v015/v017 stopped being
+  reproducible — the same checkpoints score 20/12/3 today, firing on exactly the
+  late-added tiles. `evaluate_degenerate` must be called with `probe_set=`; the
+  CLI builds probes through `build_probe_set` so the scored set and the recorded
+  id cannot disagree.
+- **Batch size is a gate-relevant hyperparameter.** The uniform solids
+  (`SOLID_PROBES`: black/flat dark/grey 114/white) are byte-identical in every
+  dataset version, so any detection on them is a property of the optimisation.
+  Every batch-16 run in the ledger scores 0; the only batch-4 run (`--low-resource`)
+  fired on three of them. `Trainer` therefore logs a `small batch size` warning
+  below `MIN_BATCH_FOR_GATE = 8` and runs `degenerate_preflight` on the solids as
+  soon as `best.pt` is written, so a broken run is caught in minutes instead of
+  after a full benchmark pass.
 - **Structured logging:** `logutil` `key=value` formatters (`info`, `warn`,
   `err`, `success`); the webapp JobManager captures them for the running-job
   log tail.

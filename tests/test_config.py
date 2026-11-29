@@ -23,7 +23,9 @@ def test_defaults():
     assert cfg.evaluation.golden_dataset == "golden-v001"
     assert len(cfg.classes) >= 8
     assert "person" in cfg.classes
-    assert cfg.collection.region_crop is True
+    # The default is the detector's own input, not the legacy snapshot crop.
+    assert cfg.collection.image_domain == "detector_region"
+    assert cfg.collection.region_crop is False
     assert cfg.collection.region_crop_height is None
     assert cfg.audit.decider.enabled is False
     assert cfg.audit.decider.model == "Mapika/decider-2b-vision"
@@ -61,6 +63,22 @@ def test_collection_region_crop_settings():
     assert cfg.base_dir == Path("/tmp/x").resolve()
 
 
+def test_collection_assume_crop_tracks_crop_domains():
+    for domain, expected in (
+        ("detector_region", True),
+        ("snapshot_crop", True),
+        ("full_frame", False),
+        ("legacy_unknown", False),
+    ):
+        cfg = build_config(
+            {"classes": ["person"], "collection": {"image_domain": domain}},
+            base_dir=Path("/tmp/x"),
+        )
+        assert cfg.collection.assume_crop is expected
+        if domain != "detector_region":
+            assert cfg.collection.region_crop is (domain == "snapshot_crop")
+
+
 def test_dataset_hard_negatives_default_and_override():
     cfg = build_config({"classes": ["person"]}, base_dir=Path("/tmp/x"))
     assert cfg.dataset.audited_only is True
@@ -89,6 +107,59 @@ def test_audit_decider_settings_mapped_from_models_section():
     assert cfg.audit.decider.model == "x/y"
     assert cfg.audit.decider.max_side == 640
     assert cfg.audit.vlm.model == ""  # untouched defaults survive
+
+
+def test_audit_reader_defaults_to_vlm():
+    cfg = build_config({}, base_dir=Path("/tmp/x"))
+    assert cfg.audit.reader == "vlm"
+    assert cfg.audit.opencode_vlm.model == "asxzy/mimo-v2.6-flash-free"
+    assert cfg.audit.opencode_vlm.agent == "general"
+    assert cfg.audit.opencode_vlm.timeout_seconds == 180.0
+    assert cfg.audit.opencode_vlm.cwd == ""
+
+
+def test_audit_concurrency_and_per_label_limit_mapped():
+    cfg = build_config({
+        "audit": {
+            "vlm_concurrency": 6,
+            "per_label_limit": {"cat": 400, "person": 0},
+        }
+    }, base_dir=Path("/tmp/x"))
+    assert cfg.audit.vlm_concurrency == 6
+    assert cfg.audit.per_label_limit == {"cat": 400, "person": 0}
+
+
+def test_audit_concurrency_minimum_one():
+    cfg = build_config({"audit": {"vlm_concurrency": 0}}, base_dir=Path("/tmp/x"))
+    assert cfg.audit.vlm_concurrency == 1
+
+
+def test_audit_opencode_reader_settings_mapped_from_models_section():
+    raw = {
+        "classes": ["person"],
+        "audit": {
+            "reader": "opencode_vlm",
+            "models": {
+                "opencode_vlm": {
+                    "model": "x/y",
+                    "agent": "scout",
+                    "timeout_seconds": 12,
+                    "cwd": "/repo",
+                },
+            },
+        },
+    }
+    cfg = build_config(raw, base_dir=Path("/tmp/x"))
+    assert cfg.audit.reader == "opencode_vlm"
+    assert cfg.audit.opencode_vlm.model == "x/y"
+    assert cfg.audit.opencode_vlm.agent == "scout"
+    assert cfg.audit.opencode_vlm.timeout_seconds == 12.0
+    assert cfg.audit.opencode_vlm.cwd == "/repo"
+
+
+def test_audit_rejects_unknown_reader():
+    with pytest.raises(ValueError, match="unknown audit.reader"):
+        build_config({"audit": {"reader": "nope"}}, base_dir=Path("/tmp/x"))
 
 
 def test_resolve_keeps_consumer_suffixes():
@@ -284,6 +355,15 @@ def test_background_defaults_match_the_documented_pipeline():
     assert cfg.evaluation.background_conf_floor < cfg.evaluation.confidence
     assert cfg.deployment.max_background_fp_per_image is None
     assert cfg.deployment.background_fp_by_class == {}
+    assert cfg.deployment.max_degenerate_detections is None
+
+
+def test_deployment_max_degenerate_detections_is_parsed(tmp_path):
+    from frigate_learn.config import load_config
+
+    cfg_file = tmp_path / "cfg.yaml"
+    cfg_file.write_text("deployment:\n  max_degenerate_detections: 0\n", encoding="utf-8")
+    assert load_config(cfg_file).deployment.max_degenerate_detections == 0
 
 
 def test_background_dirs_live_under_data(tmp_path):

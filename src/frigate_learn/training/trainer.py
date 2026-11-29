@@ -91,6 +91,7 @@ class TrainResult:
     weights_path: Path | None
     metrics: dict = field(default_factory=dict)
     dry_run: bool = False
+    degenerate_preflight: dict | None = None
 
 
 def evaluate_on_golden(config: AppConfig, weights: str, *, name: str) -> dict | None:
@@ -175,6 +176,82 @@ def _safe_before_after(
     except Exception as exc:
         error("before/after golden skipped", reason=str(exc))
         return False
+
+
+# Below this, BatchNorm running statistics are estimated from too few images per
+# step to be stable, and the drift shows up as detections on featureless inputs.
+MIN_BATCH_FOR_GATE = 8
+SMALL_BATCH_EPOCH_SCALE = 2.0
+
+
+def _warn_small_batch(batch: int, epochs: int) -> None:
+    """Warn when the step size is too small to trust BatchNorm statistics.
+
+    A batch-4 run (``--low-resource``) produced the only model in the ledger that
+    fired on the uniform solids — flat dark, mid grey and pure white — which
+    every batch-16 run scores clean. The solids are byte-identical in every
+    dataset version, so it is a property of the optimisation, not the data:
+    normalisation statistics from four images per step are noisy enough that a
+    featureless tensor lands in a region the model calls an object.
+    """
+    if batch >= MIN_BATCH_FOR_GATE:
+        return
+    suggested = round(epochs * SMALL_BATCH_EPOCH_SCALE)
+    warning(
+        "small batch size: BatchNorm statistics may be unstable",
+        batch=batch,
+        min_recommended=MIN_BATCH_FOR_GATE,
+        epochs=epochs,
+        epochs_suggested=suggested,
+        note="a batch-4 run is not comparable with batch-16 gate results",
+    )
+
+
+def degenerate_preflight(config: AppConfig, weights: Path, *, name: str) -> dict | None:
+    """Score the uniform solids right after training, before the full gate.
+
+    The solids are the cheapest possible smoke test: they are generated from
+    constants, contain nothing by construction, and any detection on them is a
+    defect that no golden or background number reveals. Running it here means a
+    broken optimisation shows up in minutes instead of after a full benchmark
+    pass, and the numbers are written into the run's metrics for the record.
+
+    Returns ``None`` when the ML stack is unavailable.
+    """
+    try:
+        from ..evaluation.backends import UltralyticsBackend
+        from ..evaluation.degenerate import default_probes, evaluate_degenerate
+    except ImportError:
+        return None
+    try:
+        root = config.resolve(config.data.root, "degenerate")
+        probes = default_probes(root, config.training.image_size)
+        backend = UltralyticsBackend(
+            str(weights),
+            imgsz=config.training.image_size,
+            device=config.training.device,
+            name=name,
+        )
+        metrics = evaluate_degenerate(backend, probes)
+    except Exception as exc:
+        error("degenerate preflight skipped", reason=str(exc))
+        return None
+    payload = {
+        "total_detections": metrics.total_detections,
+        "per_class": dict(metrics.per_class),
+        "max_conf": {k: round(v, 4) for k, v in metrics.max_conf.items()},
+    }
+    if metrics.total_detections:
+        warning(
+            "degenerate preflight FIRES on featureless inputs",
+            model=name,
+            detections=metrics.total_detections,
+            per_class=metrics.per_class,
+            max_conf=payload["max_conf"],
+        )
+    else:
+        info("degenerate preflight clean", model=name, probes=metrics.images)
+    return payload
 
 
 class _UltralyticsLogForwarder(logging.Handler):
@@ -276,6 +353,7 @@ class Trainer:
         seed: int | None = None,
         dry_run: bool = False,
         tag: str | None = None,
+        low_resource: bool = False,
     ) -> TrainResult:
         cfg = self.config.training
         candidate = resolve(model_name)
@@ -322,9 +400,18 @@ class Trainer:
             "training device",
             device=device or "ultralytics-default",
             requested=requested_device or "auto",
+            low_resource=low_resource,
         )
+        if low_resource:
+            import torch
+
+            torch.set_num_threads(1)
+            torch.set_num_interop_threads(1)
+            augment["workers"] = 0
+        _warn_small_batch(batch, epochs)
 
         bridge = None
+        preflight: dict | None = None
         try:
             bridge = _attach_ultralytics_bridge()
             if cfg.label_space == "coco80":
@@ -389,6 +476,7 @@ class Trainer:
                 _safe_before_after(
                     self.config, str(candidate.weights), str(best), run_dir, name=name
                 )
+                preflight = degenerate_preflight(self.config, best, name=model_name)
         except ImportError as exc:  # pragma: no cover - guarded by CLI precheck
             raise RuntimeError(
                 "ultralytics/torch not installed; install the 'ml' extra on the "
@@ -406,6 +494,7 @@ class Trainer:
             weights_path=best if best.exists() else None,
             metrics=metrics,
             dry_run=False,
+            degenerate_preflight=preflight,
         )
 
     @staticmethod
@@ -431,4 +520,11 @@ class Trainer:
         )
 
 
-__all__ = ["Trainer", "TrainResult", "evaluate_on_golden", "_write_before_after"]
+__all__ = [
+    "MIN_BATCH_FOR_GATE",
+    "TrainResult",
+    "Trainer",
+    "_write_before_after",
+    "degenerate_preflight",
+    "evaluate_on_golden",
+]

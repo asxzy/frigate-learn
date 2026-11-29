@@ -33,7 +33,7 @@ def test_migrations_idempotent(db):
 
 def test_applied_and_pending(db):
     applied = db.applied_migrations()
-    assert len(applied) == 6
+    assert len(applied) == 7
     assert applied == [
         "0001_initial.sql",
         "0002_multiframe_phash.sql",
@@ -41,8 +41,9 @@ def test_applied_and_pending(db):
         "0004_multi_object.sql",
         "0005_drop_review.sql",
         "0006_drop_quality.sql",
+        "0007_detector_region.sql",
     ]
-    assert db.schema_version() == 6
+    assert db.schema_version() == 7
 
 
 def test_0006_drops_quality_column(db):
@@ -65,6 +66,41 @@ def test_0004_adds_annotation_event_id(db):
             for row in conn.execute(text("PRAGMA table_info(annotations)"))
         }
     assert "event_id" in cols
+
+
+def test_0007_adds_detector_region_columns(db):
+    from sqlalchemy import text
+
+    with db.engine.connect() as conn:
+        cols = {row[1] for row in conn.execute(text("PRAGMA table_info(samples)"))}
+    assert {
+        "region_x1",
+        "region_y1",
+        "region_x2",
+        "region_y2",
+        "frame_width",
+        "frame_height",
+        "image_domain",
+        "region_source",
+    } <= cols
+
+
+def test_0007_leaves_existing_rows_with_a_null_domain(db):
+    from sqlalchemy import text
+
+    with db.session() as session:
+        session.execute(
+            text(
+                "INSERT INTO samples (id, camera, timestamp, created_at, image_domain) "
+                "VALUES ('legacy', 'cam', 1.0, '2026-01-01T00:00:00Z', NULL)"
+            )
+        )
+        session.commit()
+    with db.engine.connect() as conn:
+        domain = conn.execute(
+            text("SELECT image_domain FROM samples WHERE id = 'legacy'")
+        ).scalar()
+    assert domain is None
 
 
 def test_0004_rejects_duplicate_sample_event(db):

@@ -1,0 +1,189 @@
+classes:
+- person
+- car
+- bicycle
+- motorcycle
+- bus
+- truck
+- dog
+- cat
+frigate:
+  base_url: http://192.168.1.210:5000
+  token: ''
+  timeout_seconds: 30
+collection:
+  default_days: 7
+  cameras: []
+  labels: []
+  severity:
+  - detection
+  - alert
+  max_reviews: null
+  max_events: null
+  concurrency: 8
+  download_timeout_seconds: 60
+  keep_annotated_snapshots: false
+  dedup_enabled: true
+  phash_threshold: 10
+  image_domain: detector_region
+  region_crop_height: 320
+  background:
+    enabled: true
+    cameras: []
+    days: 3
+    classes: []
+    side: null
+    stride_ratio: 0.25
+    max_per_frame: 4
+    max_per_camera: 200
+    ratio: 0.25
+    dedup: exact
+    verify_presence: true
+    snapshot: true
+    snapshot_seconds: 180.0
+    snapshot_interval: 10.0
+    quiet_seconds: 90.0
+    snapshot_lag: 10.0
+sampling:
+  enabled: false
+  max_samples_per_event: 3
+  min_seconds_between_samples: 2
+training:
+  image_size: 320
+  epochs: 50
+  model: yolov8s
+  batch: 16
+  device: mps
+  freeze: null
+  project: null
+  seed: 1234
+  augment:
+    cutmix: 0.3
+    scale: 0.7
+    translate: 0.2
+    degrees: 5.0
+    hsv_h: 0.02
+    hsv_s: 0.7
+    hsv_v: 0.5
+    weight_decay: 0.001
+    close_mosaic: 15
+  label_space: coco80
+evaluation:
+  golden_dataset: golden-v002
+  candidates:
+  - yolov8n
+  - yolov8s
+  - yolov8l
+  confidence: 0.25
+  background_set: background
+  background_conf_floor: 0.05
+  background_recall_budget: 0.02
+deployment:
+  max_latency_ms: 20
+  min_recall_delta: -0.01
+  min_map50_delta: -0.01
+  max_cpu_percent: 80
+  baseline: yolov8l
+  max_background_fp_per_image: 0.02
+  background_fp_by_class:
+    cat: 0
+  max_degenerate_detections: 0
+dataset:
+  verified_only: false
+  audited_only: true
+  hard_negatives: true
+  background_negatives: true
+  background_ratio: 0.25
+  padding_negatives: true
+  padding_ratio: 0.5
+hailo:
+  hw_arch: hailo8
+  docker_image: frigate-learn-hailo-dfc:3.34.0
+  calib_images: data/images
+  calib_samples: 64
+  interactive: false
+  nms_meta_arch: yolov8
+  class_min_confidence:
+    person: 0.65
+automation:
+  enable:
+  - collect
+  - collect-background
+  - build
+  - benchmark-before
+  - train
+  - benchmark
+  - gate
+  - deploy
+  till: deploy
+  schedule: 0 3 * * *
+audit:
+  pipeline_version: 4
+  reader: opencode_vlm
+  vlm_concurrency: 1
+  per_label_limit:
+    cat: 400
+    person: 200
+    car: 200
+  hard_negatives_enabled: true
+  sam_grounding_ratio: 0.02
+  input: data
+  output: audit
+  training: training_audit
+  models:
+    sam:
+      backend: mlx
+      hf_repo: mlx-community/sam3-image
+      quantize_bits: 0
+      resolution: 672
+    vlm:
+      base_url: http://192.168.1.200:4001/v1
+      model: Ornith-1.5-9B
+      api_key: ${VLM_API_KEY}
+      json_mode: false
+    opencode_vlm:
+      model: asxzy/mimo-v2.6-flash-free
+      agent: general
+      timeout_seconds: 180.0
+      cwd: ''
+    decider:
+      enabled: false
+      model: Mapika/decider-2b-vision
+      max_side: 1024
+    systemone:
+      enabled: true
+      base_url: http://192.168.1.200:4001
+      model: clef-oQ4e
+      api_key: ${VLM_API_KEY}
+      timeout_seconds: 180.0
+      max_retries: 2
+      fallback: band
+      band_low: 0.25
+      band_high: 0.75
+data:
+  root: /Users/asxzy/src/frigate-learn/data
+  images: images
+  previews: previews
+  datasets: datasets
+  golden: golden
+  database: frigate_learn.db
+  migrations: migrations
+new_training:
+  seed: 1234
+  deterministic: true
+  amp: false
+  sampling:
+    mode: camera_balanced
+    max_camera_share: 0.25
+  distillation:
+    enabled: true
+    teacher: yolov8s
+  l2_sp:
+    enabled: true
+    weight: 0.0001
+  fn_auxiliary:
+    enabled: false
+  optimizer:
+    name: auto
+    lr0: 0.001
+    warmup_epochs: 3.0

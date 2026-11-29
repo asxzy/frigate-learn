@@ -42,6 +42,7 @@ PIPELINE = [
 ]
 
 BACKGROUND_RESULTS = "background-results.json"
+DEGENERATE_RESULTS = "degenerate-results.json"
 
 
 @dataclass
@@ -106,7 +107,8 @@ def run_pipeline(
 
     ctx: dict = {"dry_run": dry_run, "version": None, "train": None,
                  "benchmark_before": None, "benchmark": None, "gate": None,
-                 "train_device": device}
+                 "train_device": device,
+                 "device": config.training.device}
     reports: list[StepReport] = []
 
     handlers = {
@@ -217,18 +219,24 @@ def _step_build(config: AppConfig, db: Database, ctx: dict) -> StepReport:
         verified_only=config.dataset.verified_only,
         audited_only=config.dataset.audited_only,
         hard_negatives=config.dataset.hard_negatives,
+        background_negatives=config.dataset.background_negatives,
+        background_ratio=config.dataset.background_ratio,
+        padding_negatives=config.dataset.padding_negatives,
+        padding_ratio=config.dataset.padding_ratio,
     )
     ctx["version"] = version
     return StepReport(
         name="build",
         status="executed",
         message=f"version={version} total={summary.total} written={summary.images_written} "
-        f"hn={summary.hard_negatives} bg={summary.background_negatives}",
+        f"hn={summary.hard_negatives} bg={summary.background_negatives} "
+        f"pad={summary.padding_negatives}",
         data={
             "version": version,
             "written": summary.images_written,
             "hard_negatives": summary.hard_negatives,
             "background_negatives": summary.background_negatives,
+            "padding_negatives": summary.padding_negatives,
         },
     )
 
@@ -449,6 +457,7 @@ def _step_gate(config: AppConfig, db: Database, ctx: dict) -> StepReport:
         from .evaluation.benchmark import results_from_json
 
         results = results_from_json(file)
+    from .evaluation.degenerate import current_probe_set_id
     from .evaluation.gate import evaluate_gate, record_deployment
 
     baseline = None
@@ -456,13 +465,28 @@ def _step_gate(config: AppConfig, db: Database, ctx: dict) -> StepReport:
         if r.name == config.deployment.baseline:
             baseline = r
             break
+    probe_set = current_probe_set_id(config.background_set_dir())
     verdicts = []
     for result in results:
         ref = baseline if result.name != config.deployment.baseline else None
         background = _load_background(config, ctx, result.name)
-        gate = evaluate_gate(result, config.deployment, ref, background=background)
+        degenerate = _load_degenerate(config, ctx, result.name)
+        gate = evaluate_gate(
+            result,
+            config.deployment,
+            ref,
+            background=background,
+            degenerate=degenerate,
+            expected_probe_set=probe_set,
+        )
         record_deployment(
-            config, db, result, gate, version=result.version, background=background
+            config,
+            db,
+            result,
+            gate,
+            version=result.version,
+            background=background,
+            degenerate=degenerate,
         )
         verdicts.append(f"{result.name}={'PASS' if gate.passed else 'FAIL'}")
     ctx["gate"] = "; ".join(verdicts)
@@ -478,10 +502,12 @@ def _load_background(config: AppConfig, ctx: dict, name: str | None = None):
 
     Matching by name is the whole point: a verdict has to be judged against the
     numbers measured for *that* model. Handing every candidate the best model's
-    result would pass models that hallucinate on their own background. A
-    single-entry file is accepted as-is so a one-model run still gates, and a
-    candidate with no entry returns None, which the gate reports as "not
-    measured" rather than as a pass.
+    result would pass models that hallucinate on their own background.
+
+    A candidate with no entry returns None, which the gate reports as "not
+    measured" rather than as a pass. A file holding exactly one result is *not*
+    a licence to reuse it: that fallback handed a lone ``yolov8s-v023`` entry to
+    unrelated candidates, so the gate judged them on another model's numbers.
     """
     from .evaluation.background import results_from_json
 
@@ -501,7 +527,39 @@ def _load_background(config: AppConfig, ctx: dict, name: str | None = None):
     for m in metrics:
         if m.name == name:
             return m
-    return metrics[0] if len(metrics) == 1 else None
+    return None
+
+
+def _load_degenerate(config: AppConfig, ctx: dict, name: str | None = None):
+    """Degenerate-input metrics for one candidate, matched by name.
+
+    Same name-matching contract as ``_load_background``: a candidate is judged on
+    the probes that were scored *for it*, and a candidate with no entry returns
+    None, which the gate reports as "not measured" rather than as a pass. A
+    single-entry file is not reused for a different candidate's name.
+    """
+    from .evaluation.degenerate import results_from_json
+
+    metrics = ctx.get("degenerate")
+    if not metrics:
+        file = config.resolve(config.data.root, DEGENERATE_RESULTS)
+        if not file.is_file():
+            return None
+        try:
+            metrics = results_from_json(file)
+        except (OSError, ValueError):
+            return None
+    if not metrics:
+        return None
+    if name is None:
+        return min(
+            metrics,
+            key=lambda m: (m.total_detections, max(m.max_conf.values(), default=0.0)),
+        )
+    for m in metrics:
+        if m.name == name:
+            return m
+    return None
 
 
 def _step_deploy(config: AppConfig, db: Database, ctx: dict) -> StepReport:

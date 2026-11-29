@@ -25,10 +25,20 @@ from typing import Callable, Sequence
 
 from sqlalchemy.exc import IntegrityError
 
-from ..config import AppConfig
+from PIL import Image
+
+from ..config import DETECTOR_DOMAIN, AppConfig
 from ..db import Database
 from ..frigate.client import FrigateAPIError, FrigateClient
-from ..frigate.region import region_crop_geometry
+from ..frigate.region import (
+    TRACK_MULTIPLIER,
+    detector_region,
+    detector_region_min_size,
+    frame_box_to_region,
+    materialize_detector_region,
+    region_crop_geometry,
+    region_pixels,
+)
 from ..frigate.reviews import extract_event_ids
 from ..logutil import debug, error, info, warning
 from ..models import Annotation, CollectionFailure, Job, Sample, utcnow
@@ -313,12 +323,15 @@ class Collector:
     def _frame_times(self, event) -> list[float | None]:
         """Decide which frame times to fetch for one event (P3 temporal sampling).
 
-        Region crops are single-frame only: the event box is a single-frame
+        Cropped modes are single-frame only: the event box is a single-frame
         artifact, so a stale box on a resampled frame would crop the wrong area.
-        Returns ``[None]`` (the Frigate default frame) in that case, or unless
-        sampling is enabled and the event spans enough time to space frames apart.
+        That applies to both the detector region (sized from the box, and the
+        stored region is the one the detector used for *that* frame) and the
+        legacy snapshot crop. Returns ``[None]`` (the Frigate default frame) in
+        those cases, or unless sampling is enabled and the event spans enough
+        time to space frames apart.
         """
-        if self.config.collection.region_crop:
+        if self.config.collection.image_domain != "full_frame":
             return [None]
         samp = self.config.sampling
         if not samp.enabled or samp.max_samples_per_event <= 1:
@@ -437,7 +450,10 @@ class Collector:
                     f"event not completed (end_time is None); refusing in-progress snapshot"
                 )
 
-            crop = self.config.collection.region_crop
+            if self.config.collection.image_domain == DETECTOR_DOMAIN:
+                return self._collect_detector_region(event, event_id)
+
+            crop = self.config.collection.image_domain == "snapshot_crop"
             if crop and not self._has_sane_box(event.box):
                 return EventOutcome(status="skip")
             crop_height = self.config.collection.region_crop_height or self.config.training.image_size
@@ -581,14 +597,199 @@ class Collector:
             self._record_failure(event_id, f"{type(exc).__name__}: {exc}")
             return EventOutcome(status="fail", error=str(exc))
 
+    # --- detector-domain collection ---------------------------------------
+
+    def _collect_detector_region(self, event, event_id: str) -> EventOutcome:
+        """Store the tensor the detector is fed: the square, black-padded region.
+
+        This is the training-domain invariant, enforced. Frigate core sizes a
+        square region of side ``max(box_w, box_h) * multiplier`` (1.35 for
+        tracked/untracked clusters, 2.0 for standalone motion), clamps its
+        ORIGIN inside the frame but not its SIZE, fills the out-of-frame
+        remainder black (Y=16 -> RGB 0,0,0) and resizes to the model input. A
+        snapshot crop is a different image: it uses 300/1.1 and clips instead of
+        padding, so a model trained on it has never seen the black that can be
+        most of the detector's input.
+
+        The region comes from ``data.region`` -- the region the detector actually
+        ran on. It is NOT recomputed from the detection box, because Frigate
+        sizes it from the tracker's velocity-extrapolated estimate unioned over
+        its cluster. Only when the API omits it do we derive it, and the sample
+        records that it was derived.
+
+        Each event produces its own canvas: two events can share a frame but
+        their regions differ, so the full-frame duplicate merge does not apply.
+        """
+        size = self._camera_frame_size(event.camera)
+        if size is None:
+            return EventOutcome(status="fail", error="no camera frame size")
+        frame_w, frame_h = size
+
+        region = event.region
+        region_source = "api"
+        if region is None:
+            if not self._has_sane_box(event.box):
+                return EventOutcome(status="skip")
+            min_size = detector_region_min_size(
+                self.config.training.image_size, self.config.training.image_size
+            )
+            pixels = detector_region(
+                frame_w, frame_h, event.box, min_size, multiplier=TRACK_MULTIPLIER
+            )
+            if pixels is None:
+                return EventOutcome(status="skip")
+            region = (
+                pixels[0] / frame_w,
+                pixels[1] / frame_h,
+                pixels[2] / frame_w,
+                pixels[3] / frame_h,
+            )
+            region_source = "derived"
+
+        region_px = region_pixels(region, frame_w, frame_h)
+        if region_px[2] <= region_px[0] or region_px[3] <= region_px[1]:
+            return EventOutcome(status="skip")
+
+        stored = 0
+        skipped = 0
+        false_positives = 0
+        for frame_index, frame_ts in enumerate(self._frame_times(event)):
+            sample_id = str(uuid.uuid4())
+            image_path = self._image_path(
+                event.camera, event.start_time, sample_id, ".png"
+            )
+            source_path = image_path.with_name(f"{sample_id}-frame.jpg")
+            try:
+                self.client.download_clean_snapshot(
+                    event_id,
+                    source_path,
+                    timestamp=frame_ts,
+                    width=frame_w,
+                    height=frame_h,
+                )
+                with Image.open(source_path) as handle:
+                    frame = handle.convert("RGB")
+                canvas = self._cap_region_canvas(
+                    materialize_detector_region(frame, region_px, fill=0)
+                )
+                canvas.save(image_path, format="PNG")
+            finally:
+                source_path.unlink(missing_ok=True)
+
+            image_hash = self._hash_file(image_path)
+            if self._is_duplicate_frame(event.camera, image_hash, image_path):
+                image_path.unlink(missing_ok=True)
+                skipped += 1
+                debug("skipped duplicate region", event_id=event.id, camera=event.camera)
+                continue
+
+            debug_path = None
+            if self.config.collection.keep_annotated_snapshots:
+                debug_path = image_path.with_name(f"{sample_id}-debug.jpg")
+                self.client.download_annotated_crop(event_id, debug_path)
+
+            phash = None
+            if self.config.collection.dedup_enabled:
+                try:
+                    phash = dhash_file(image_path)
+                except Exception as exc:
+                    debug("phash failed", event_id=event.id, error=str(exc))
+
+            box = self._region_box(event, region, frame_w, frame_h)
+            false_positive = bool(getattr(event, "false_positive", False))
+            sample = Sample(
+                id=sample_id,
+                camera=event.camera,
+                timestamp=frame_ts if frame_ts is not None else event.start_time,
+                event_id=event.id,
+                frame_index=frame_index,
+                image_path=str(image_path),
+                debug_image_path=str(debug_path) if debug_path else None,
+                image_hash=image_hash,
+                perceptual_hash=phash,
+                source="frigate_fp" if false_positive else "frigate",
+                frigate_label=event.label,
+                frigate_score=event.score if event.score is not None else event.top_score,
+                frigate_x1=box[0] if box else None,
+                frigate_y1=box[1] if box else None,
+                frigate_x2=box[2] if box else None,
+                frigate_y2=box[3] if box else None,
+                region_x1=region[0],
+                region_y1=region[1],
+                region_x2=region[2],
+                region_y2=region[3],
+                frame_width=frame_w,
+                frame_height=frame_h,
+                image_domain=DETECTOR_DOMAIN,
+                region_source=region_source,
+                status="collected",
+            )
+            with self.db.session() as session:
+                session.add(sample)
+                session.commit()
+            info(
+                "collected detector region",
+                camera=event.camera,
+                event_id=event.id,
+                sample_id=sample_id,
+                label=event.label,
+                region=f"{region_px[2] - region_px[0]}x{region_px[3] - region_px[1]}",
+                region_source=region_source,
+                false_positive=false_positive,
+            )
+            stored += 1
+            if false_positive:
+                false_positives += 1
+
+        if stored:
+            return EventOutcome(
+                status="ok",
+                stored=stored,
+                skipped=skipped,
+                false_positives=false_positives,
+            )
+        return EventOutcome(status="dup", stored=0, skipped=skipped)
+
+    def _region_box(self, event, region, frame_w: int, frame_h: int):
+        """The detection box in region-normalized coordinates, clamped.
+
+        Frigate clamps its boxes to the frame, so a box that was detected on the
+        black remainder maps back to a sliver along the region edge. Clamping
+        again here keeps a stored label a valid YOLO row; the value is the
+        visible extent, not the model's raw output.
+        """
+        if event.box is None:
+            return None
+        converted = frame_box_to_region(event.box, region, frame_w, frame_h)
+        if converted is None:
+            return None
+        return tuple(min(1.0, max(0.0, value)) for value in converted)
+
+    def _cap_region_canvas(self, canvas):
+        """Downscale a pathological region canvas rather than fill the disk."""
+        limit = self.config.collection.max_region_pixels
+        width, height = canvas.size
+        if not limit or width * height <= limit:
+            return canvas
+        scale = (limit / (width * height)) ** 0.5
+        capped = (max(1, int(width * scale)), max(1, int(height * scale)))
+        warning(
+            "region canvas downscaled",
+            original=f"{width}x{height}",
+            capped=f"{capped[0]}x{capped[1]}",
+        )
+        return canvas.resize(capped, Image.LANCZOS)
+
     # --- storage helpers --------------------------------------------------
 
     def images_dir(self) -> Path:
         return self.config.images_dir()
 
-    def _image_path(self, camera: str, timestamp: float, sample_id: str) -> Path:
+    def _image_path(
+        self, camera: str, timestamp: float, sample_id: str, suffix: str = ".jpg"
+    ) -> Path:
         day = datetime.fromtimestamp(timestamp, tz=timezone.utc).strftime("%Y%m%d")
-        return self.images_dir() / day / camera / f"{sample_id}.jpg"
+        return self.images_dir() / day / camera / f"{sample_id}{suffix}"
 
     @staticmethod
     def _hash_file(path: Path) -> str:

@@ -17,12 +17,20 @@ from typing import Any
 import yaml
 
 from .classes import COCO_80, coco_index, trainable_mask
+from .logutil import warning
 
 Env = dict[str, str]
 
 _ENV_TOKEN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(:-([^}]*))?\}|\$([A-Za-z_][A-Za-z0-9_]*)")
 
 DEFAULT_CLASSES = ["person", "car", "bicycle", "motorcycle", "bus", "truck", "dog", "cat"]
+
+# Coordinate spaces a stored sample image can be in. `detector_region` is the
+# only one the model is ever fed at inference; the rest are legacy. A dataset
+# must not mix them.
+IMAGE_DOMAINS = ("detector_region", "snapshot_crop", "full_frame", "legacy_unknown")
+DETECTOR_DOMAIN = "detector_region"
+CROP_DOMAINS = ("detector_region", "snapshot_crop")
 
 
 @dataclass
@@ -103,18 +111,58 @@ class CollectionSettings:
     # frames from the same camera.
     dedup_enabled: bool = True
     phash_threshold: int = 10
-    # Training-domain invariant: the stored image must be exactly what the
-    # Frigate detector sends to its model at inference. The detector works on
-    # the server-side region crop of the event box (`crop=1&height=<H>`
-    # snapshots), so region_crop defaults to TRUE and training/golden eval
-    # consume that same detector input. Full-frame storage is a legacy opt-out
-    # (`region_crop: false` or `collect --no-region-crop`); crop-trained
-    # weights regress on full-frame evaluation and vice versa, so the two
-    # modes must never be mixed within one dataset.
-    region_crop: bool = True
+    # Coordinate space of the stored image. This IS the training-domain
+    # invariant, and the correction to a long-standing mistake: the detector is
+    # NOT fed a `crop=1&height=<H>` snapshot. Frigate core builds a square
+    # region of side `max(box_w, box_h) * multiplier` (1.35 tracked / 2.0 motion
+    # / 1.0 startup, floor 320), clamps its ORIGIN inside the frame but not its
+    # SIZE, fills the out-of-frame remainder BLACK (Y=16) and resizes to the
+    # model input size. See docs/frigate-detector-preprocessing.md.
+    #
+    #   detector_region  the square region canvas, black-padded -- what the
+    #                    model actually receives. The only aligned mode.
+    #   snapshot_crop    legacy: `calculate_region(300, 1.1)` then a numpy clip.
+    #   full_frame       legacy: the whole detect frame.
+    #
+    # Modes must never be mixed inside one dataset; the builder enforces that.
+    image_domain: str = "detector_region"
+    # Deprecated. Kept so old configs and callers keep loading; it is a view on
+    # `image_domain` with the meaning it always actually had: `true` selected
+    # the snapshot crop (`crop=1&height=<H>`), which is NOT the detector region.
+    # Setting it to `true` never selects the aligned path.
+    # Legacy snapshot-crop output height (`snapshot_crop` mode only).
     region_crop_height: int | None = None
+    # Refuse to write a region canvas above this many pixels (defends against a
+    # pathological region filling the disk); larger canvases are downscaled.
+    max_region_pixels: int = 4_000_000
     # background-only crop mining (see BackgroundSettings)
     background: BackgroundSettings = field(default_factory=BackgroundSettings)
+
+    @property
+    def region_crop(self) -> bool:
+        return self.image_domain == "snapshot_crop"
+
+    @region_crop.setter
+    def region_crop(self, value: bool | None) -> None:
+        if value is None:
+            return
+        self.image_domain = "snapshot_crop" if value else "full_frame"
+
+    @property
+    def assume_crop(self) -> bool:
+        """True when stored boxes are normalized to the stored crop image.
+
+        Both crop domains qualify: `detector_region` (the aligned mode) and the
+        legacy `snapshot_crop`. Do not use `region_crop` for this: it is a view
+        that is False under `detector_region`, and a False here selects the
+        annotations table, which is empty in a collector-only database.
+        """
+        return self.image_domain in CROP_DOMAINS
+
+    def set_image_domain(self, domain: str) -> None:
+        if domain not in IMAGE_DOMAINS:
+            raise ValueError(f"image_domain must be one of {IMAGE_DOMAINS}, got {domain!r}")
+        self.image_domain = domain
 
 
 @dataclass
@@ -152,6 +200,18 @@ class DatasetSettings:
     # train images.
     background_negatives: bool = True
     background_ratio: float = 0.25
+    # Emit the padded, object-free detector-domain canvases manufactured by
+    # `dataset.padding`: object-free background tiles fitted to the frame and
+    # materialised through the detector's real multipliers and region origins,
+    # plus uniform and all-pad canvases. These are the inputs the snapshot path
+    # structurally cannot produce, and a candidate that never sees them keeps
+    # answering "cat" to the black padding Frigate actually sends. The
+    # separate ratio is deliberate: padding tiles carry their own cap rather
+    # than competing with content negatives, and that cap must be able to sit
+    # well above `background_ratio` for the degenerate probe family to be
+    # suppressed.
+    padding_negatives: bool = True
+    padding_ratio: float = 0.5
 
 
 @dataclass
@@ -208,6 +268,15 @@ class DeploymentSettings:
     # (e.g. {cat: 0} = "never call background a cat").
     max_background_fp_per_image: float | None = None
     background_fp_by_class: dict[str, int] = field(default_factory=dict)
+    # Absolute cap on detections across the degenerate-input probe family
+    # (evaluation.degenerate): pure black, uniform fills, and object-free tiles
+    # pasted into an oversized region with the detector's black padding. No
+    # object can exist in any probe, so the only correct count is 0. This is
+    # deliberately separate from the background envelope: the background set is
+    # mined through the snapshot path, which clips instead of padding, so it
+    # structurally cannot contain the input that broke the deployed model.
+    # null = not enforced; a missing measurement never counts as a pass.
+    max_degenerate_detections: int | None = None
     baseline: str = "yolov8l"        # candidate name treated as the deployment baseline
 
 
@@ -219,7 +288,9 @@ class HailoSettings:
     docker_image: str | None = None     # compiled DFC image, required to compile on macOS
     calib_images: str | None = None     # dir of .jpg/.png/.jpeg frames for quantization
     calib_samples: int = 64             # how many frames to fold into the calibration .npy
-    interactive: bool = False           # always pass `-y` to the DFC parser (auto-NMS)
+    interactive: bool = False           # True drops `-y`, leaving the DFC prompts to a human
+    nms_meta_arch: str = "yolov8"       # `meta_arch=` of the nms_postprocess model script
+    class_min_confidence: dict[str, float] | None = None
 
 
 
@@ -264,6 +335,16 @@ class AuditVlmSettings:
 
 
 @dataclass
+class AuditOpencodeVlmSettings:
+    """opencode subagent reader settings (replaces the oMLX VLM server)."""
+
+    model: str = "asxzy/mimo-v2.6-flash-free"
+    agent: str = "general"
+    timeout_seconds: float = 180.0
+    cwd: str = ""
+
+
+@dataclass
 class AuditGeometrySettings:
     """Deterministic geometry gates (opt-in; defaults record only)."""
 
@@ -291,20 +372,54 @@ class AuditDeciderSettings:
 
 
 @dataclass
+class AuditSystemOneSettings:
+    """oMLX SystemOne typed-decision verifier settings.
+
+    When ``enabled``, ``POST /v1/systemone`` answers the same two-stage
+    questions as the oMLX VLM (reported class + box coverage, then a
+    label-free presence check), but every answer carries a probability per
+    option instead of generated text, so no JSON parsing is involved.
+
+    ``fallback`` controls whether the oMLX VLM is consulted as well:
+    ``never``, ``band`` only when a SystemOne probability lands inside
+    ``band_low``/``band_high`` (an undecided typed answer), or ``always``.
+    In the band the VLM verdict wins and both readings are recorded in the
+    verdict's ``raw`` payload. The YAML booleans ``off``/``on`` are accepted
+    as aliases for ``never``/``always``.
+    """
+
+    enabled: bool = False
+    base_url: str = "http://127.0.0.1:4001"
+    model: str = "clef-oQ4e"
+    api_key: str = ""
+    timeout_seconds: float = 180.0
+    max_retries: int = 2
+    fallback: str = "band"
+    band_low: float = 0.25
+    band_high: float = 0.75
+
+
+@dataclass
 class AuditSettings:
     """Dataset audit and pseudo-labeling pipeline configuration."""
 
     pipeline_version: int = 1
     max_consecutive_vlm_errors: int = 5
+    vlm_concurrency: int = 1
+    per_label_limit: dict[str, int] = field(default_factory=dict)
+    reader: str = "vlm"
     input: str = "data"
     output: str = "audit"
     training: str = "training_audit"
     labels: list[str] = field(default_factory=list)
     sam: AuditSamSettings = field(default_factory=AuditSamSettings)
     vlm: AuditVlmSettings = field(default_factory=AuditVlmSettings)
+    opencode_vlm: AuditOpencodeVlmSettings = field(default_factory=AuditOpencodeVlmSettings)
     decider: AuditDeciderSettings = field(default_factory=AuditDeciderSettings)
+    systemone: AuditSystemOneSettings = field(default_factory=AuditSystemOneSettings)
     geometry: AuditGeometrySettings = field(default_factory=AuditGeometrySettings)
     hard_negatives_enabled: bool = False
+    sam_grounding_ratio: float = 0.02
     negative_sampling_enabled: bool = False
     samples_per_crop: int = 0
 
@@ -442,6 +557,12 @@ def _as_optional_float(value: Any) -> float | None:
     return float(value)
 
 
+def _as_optional_int(value: Any) -> int | None:
+    if value is None or value == "":
+        return None
+    return int(value)
+
+
 def _pop(data: dict[str, Any], key: str, default: Any = None) -> Any:
     return data.get(key, default)
 
@@ -490,9 +611,34 @@ def build_config(raw: dict[str, Any], base_dir: Path) -> AppConfig:
     cfg.collection.phash_threshold = int(
         _pop(col, "phash_threshold", cfg.collection.phash_threshold)
     )
-    cfg.collection.region_crop = bool(_pop(col, "region_crop", cfg.collection.region_crop))
+    # `image_domain` wins when set. Otherwise a legacy `region_crop` is mapped:
+    # true -> snapshot_crop (what it always actually meant), false -> full_frame.
+    explicit_domain = _pop(col, "image_domain", None)
+    legacy_crop = _pop(col, "region_crop", None)
+    if explicit_domain is not None:
+        domain = str(explicit_domain)
+        if domain not in IMAGE_DOMAINS:
+            raise ValueError(
+                f"collection.image_domain must be one of {IMAGE_DOMAINS}, got {domain!r}"
+            )
+        cfg.collection.image_domain = domain
+        if legacy_crop is not None:
+            warning(
+                "collection.image_domain is set; ignoring the deprecated region_crop"
+            )
+    elif legacy_crop is not None:
+        cfg.collection.region_crop = bool(legacy_crop)
+        warning(
+            "collection.region_crop is deprecated and never meant the detector "
+            "region; mapped to image_domain=" + cfg.collection.image_domain + ". "
+            "Set collection.image_domain: detector_region to train on what the "
+            "detector actually receives."
+        )
     cfg.collection.region_crop_height = _as_optional_int(
         _pop(col, "region_crop_height", None)
+    )
+    cfg.collection.max_region_pixels = int(
+        _pop(col, "max_region_pixels", cfg.collection.max_region_pixels)
     )
     bg = _section(col, "background")
     cfg.collection.background.enabled = bool(
@@ -542,12 +688,29 @@ def build_config(raw: dict[str, Any], base_dir: Path) -> AppConfig:
     cfg.audit.max_consecutive_vlm_errors = int(
         _pop(au, "max_consecutive_vlm_errors", cfg.audit.max_consecutive_vlm_errors)
     )
+    cfg.audit.vlm_concurrency = max(
+        1, int(_pop(au, "vlm_concurrency", cfg.audit.vlm_concurrency))
+    )
+    raw_limits = _pop(au, "per_label_limit", cfg.audit.per_label_limit)
+    if isinstance(raw_limits, dict):
+        cfg.audit.per_label_limit = {
+            str(k): max(0, int(v)) for k, v in raw_limits.items()
+        }
+    cfg.audit.reader = str(_pop(au, "reader", cfg.audit.reader))
+    if cfg.audit.reader not in ("vlm", "opencode_vlm", "systemone", "decider"):
+        raise ValueError(
+            f"unknown audit.reader {cfg.audit.reader!r}; expected 'vlm', "
+            "'opencode_vlm', 'systemone' or 'decider'"
+        )
     cfg.audit.input = str(_pop(au, "input", cfg.audit.input))
     cfg.audit.output = str(_pop(au, "output", cfg.audit.output))
     cfg.audit.training = str(_pop(au, "training", cfg.audit.training))
     cfg.audit.labels = _as_str_list(_pop(au, "labels", cfg.audit.labels))
     cfg.audit.hard_negatives_enabled = bool(
         _pop(au, "hard_negatives_enabled", cfg.audit.hard_negatives_enabled)
+    )
+    cfg.audit.sam_grounding_ratio = float(
+        _pop(au, "sam_grounding_ratio", cfg.audit.sam_grounding_ratio)
     )
     cfg.audit.negative_sampling_enabled = bool(
         _pop(au, "negative_sampling_enabled", cfg.audit.negative_sampling_enabled)
@@ -598,6 +761,17 @@ def build_config(raw: dict[str, Any], base_dir: Path) -> AppConfig:
     )
     cfg.audit.vlm.max_retries = int(_pop(au_vlm, "max_retries", cfg.audit.vlm.max_retries))
     cfg.audit.vlm.json_mode = bool(_pop(au_vlm, "json_mode", cfg.audit.vlm.json_mode))
+    au_oc = _section(au_models, "opencode_vlm")
+    cfg.audit.opencode_vlm.model = str(
+        _pop(au_oc, "model", cfg.audit.opencode_vlm.model)
+    )
+    cfg.audit.opencode_vlm.agent = str(
+        _pop(au_oc, "agent", cfg.audit.opencode_vlm.agent)
+    )
+    cfg.audit.opencode_vlm.timeout_seconds = float(
+        _pop(au_oc, "timeout_seconds", cfg.audit.opencode_vlm.timeout_seconds)
+    )
+    cfg.audit.opencode_vlm.cwd = str(_pop(au_oc, "cwd", cfg.audit.opencode_vlm.cwd))
     au_dec = _section(au_models, "decider")
     cfg.audit.decider.enabled = bool(
         _pop(au_dec, "enabled", cfg.audit.decider.enabled)
@@ -606,6 +780,43 @@ def build_config(raw: dict[str, Any], base_dir: Path) -> AppConfig:
     cfg.audit.decider.max_side = int(
         _pop(au_dec, "max_side", cfg.audit.decider.max_side)
     )
+    au_so = _section(au_models, "systemone")
+    cfg.audit.systemone.enabled = bool(
+        _pop(au_so, "enabled", cfg.audit.systemone.enabled)
+    )
+    cfg.audit.systemone.base_url = str(
+        _pop(au_so, "base_url", cfg.audit.systemone.base_url)
+    )
+    cfg.audit.systemone.model = str(_pop(au_so, "model", cfg.audit.systemone.model))
+    cfg.audit.systemone.api_key = str(
+        _pop(au_so, "api_key", cfg.audit.systemone.api_key)
+    )
+    cfg.audit.systemone.timeout_seconds = float(
+        _pop(au_so, "timeout_seconds", cfg.audit.systemone.timeout_seconds)
+    )
+    cfg.audit.systemone.max_retries = int(
+        _pop(au_so, "max_retries", cfg.audit.systemone.max_retries)
+    )
+    raw_fallback = _pop(au_so, "fallback", cfg.audit.systemone.fallback)
+    cfg.audit.systemone.fallback = str(raw_fallback)
+    cfg.audit.systemone.band_low = float(
+        _pop(au_so, "band_low", cfg.audit.systemone.band_low)
+    )
+    cfg.audit.systemone.band_high = float(
+        _pop(au_so, "band_high", cfg.audit.systemone.band_high)
+    )
+    if isinstance(raw_fallback, bool):
+        cfg.audit.systemone.fallback = "always" if raw_fallback else "never"
+    elif cfg.audit.systemone.fallback in ("off", "false", "False"):
+        cfg.audit.systemone.fallback = "never"
+    elif cfg.audit.systemone.fallback in ("on", "true", "True"):
+        cfg.audit.systemone.fallback = "always"
+    if cfg.audit.systemone.fallback not in ("never", "band", "always"):
+        raise ValueError(
+            f"unknown audit.models.systemone.fallback {cfg.audit.systemone.fallback!r}; "
+            "expected 'never' (SystemOne only), 'band' (VLM when the typed answer is "
+            "undecided) or 'always' (VLM on every sample)"
+        )
     au_geom = _section(au, "geometry")
     cfg.audit.geometry.min_mask_area = int(
         _pop(au_geom, "min_mask_area", cfg.audit.geometry.min_mask_area)
@@ -641,6 +852,12 @@ def build_config(raw: dict[str, Any], base_dir: Path) -> AppConfig:
     )
     cfg.dataset.background_ratio = float(
         _pop(ds, "background_ratio", cfg.dataset.background_ratio)
+    )
+    cfg.dataset.padding_negatives = bool(
+        _pop(ds, "padding_negatives", cfg.dataset.padding_negatives)
+    )
+    cfg.dataset.padding_ratio = float(
+        _pop(ds, "padding_ratio", cfg.dataset.padding_ratio)
     )
 
     tr = _section(raw, "training")
@@ -715,6 +932,9 @@ def build_config(raw: dict[str, Any], base_dir: Path) -> AppConfig:
         str(k): int(v)
         for k, v in _section(dep, "background_fp_by_class").items()
     }
+    cfg.deployment.max_degenerate_detections = _as_optional_int(
+        _pop(dep, "max_degenerate_detections", None)
+    )
     cfg.deployment.baseline = str(_pop(dep, "baseline", cfg.deployment.baseline))
 
     hai = _section(raw, "hailo")
@@ -727,6 +947,43 @@ def build_config(raw: dict[str, Any], base_dir: Path) -> AppConfig:
         cfg.hailo.calib_images = str(cfg.hailo.calib_images)
     cfg.hailo.calib_samples = int(_pop(hai, "calib_samples", cfg.hailo.calib_samples))
     cfg.hailo.interactive = bool(_pop(hai, "interactive", cfg.hailo.interactive))
+    cfg.hailo.nms_meta_arch = str(_pop(hai, "nms_meta_arch", cfg.hailo.nms_meta_arch))
+    override = _pop(hai, "class_min_confidence", None)
+    if override is not None:
+        if not isinstance(override, dict):
+            raise TypeError(
+                f"hailo.class_min_confidence must be a mapping of class name to "
+                f"confidence, got {type(override).__name__}"
+            )
+        known = set(cfg.model_class_names())
+        floors: dict[str, float] = {}
+        for label, value in override.items():
+            if not isinstance(value, (int, float)) or isinstance(value, bool):
+                raise TypeError(
+                    f"hailo.class_min_confidence[{label!r}] must be a number, "
+                    f"got {value!r}"
+                )
+            floor = float(value)
+            if not 0.0 < floor <= 1.0:
+                raise ValueError(
+                    f"hailo.class_min_confidence[{label!r}] must be in (0, 1], "
+                    f"got {floor}"
+                )
+            if known and str(label) not in known:
+                raise ValueError(
+                    f"hailo.class_min_confidence names unknown class {label!r}; "
+                    f"expected one of {sorted(known)}"
+                )
+            floors[str(label)] = floor
+        cfg.hailo.class_min_confidence = floors or None
+    if cfg.hailo.nms_meta_arch not in (
+        "yolov5", "yolov5_seg", "yolov6", "yolov8", "yolox", "ssd", "damoyolo", "centernet",
+    ):
+        raise ValueError(
+            f"unknown hailo.nms_meta_arch {cfg.hailo.nms_meta_arch!r}; expected a DFC "
+            "NMS meta architecture ('yolov5', 'yolov5_seg', 'yolov6', 'yolov8', "
+            "'yolox', 'ssd', 'damoyolo' or 'centernet')"
+        )
     if cfg.hailo.hw_arch not in ("hailo8", "hailo8l", "hailo8r"):
         raise ValueError(
             f"unknown hailo.hw_arch {cfg.hailo.hw_arch!r}; "

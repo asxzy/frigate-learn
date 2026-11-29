@@ -156,7 +156,10 @@ def _run(model_repo: str, image, questions) -> list[list[float]]:
     with torch.no_grad():
         logits = model.slot_logits(inp)
     probs = torch.softmax(logits.float(), -1)
-    return [[round(float(x), 6) for x in row] for row in probs]
+    return [
+        [round(float(x), 6) for x in row[: len(options)]]
+        for row, (_text, options) in zip(probs, questions)
+    ]
 
 
 def _get_model(model_repo: str):

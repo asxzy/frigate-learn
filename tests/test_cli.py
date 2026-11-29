@@ -309,7 +309,11 @@ def test_benchmark_background_scores_the_newly_trained_run(dbenv, monkeypatch, t
     )
 
     def _backend(weights, *, name=None, **kwargs):
-        return type("B", (), {"name": name or "yolov8s"})()
+        return type(
+            "B",
+            (),
+            {"name": name or "yolov8s", "predict": lambda self, path, confidence=0.25: []},
+        )()
 
     monkeypatch.setattr(
         "frigate_learn.evaluation.backends.UltralyticsBackend", _backend
@@ -341,3 +345,92 @@ def test_benchmark_background_scores_the_newly_trained_run(dbenv, monkeypatch, t
     )
     assert result.exit_code == 0, result.output
     assert seen["names"] == ["yolov8s", "yolov8s-v005"]
+
+
+def test_benchmark_candidate_trained_run_keeps_its_name(dbenv, monkeypatch, tmp_path):
+    """A trained run passed through --candidate is evaluated once under its run
+    name. Falling back to the weights stem ('best.pt' => 'best') runs the whole
+    golden pass twice and hands the background pass a name nothing resolves."""
+    import json
+    from pathlib import Path as _Path
+
+    from frigate_learn import cli as cli_mod
+
+    golden = tmp_path / "data" / "golden" / "golden-v001"
+    (golden / "images").mkdir(parents=True)
+    (golden / "labels").mkdir(parents=True)
+    (golden / "dataset.yaml").write_text("path: .\ntrain: images\n")
+    from PIL import Image
+
+    Image.new("RGB", (320, 320), (10, 20, 30)).save(golden / "images" / "g0.jpg")
+    (golden / "labels" / "g0.txt").write_text("0 0.5 0.5 0.2 0.2\n")
+    (golden / "manifest.jsonl").write_text(
+        json.dumps({"sample_id": "g0", "image": "g0.jpg", "camera": "front"}) + "\n"
+    )
+
+    seen = {}
+    evaluated = []
+
+    def _fake_background(config, *, names, **kwargs):
+        seen["names"] = list(names)
+
+    monkeypatch.setattr(cli_mod, "_background_benchmark", _fake_background)
+    monkeypatch.setattr(
+        "frigate_learn.evaluation.benchmark.latest_trained_run",
+        lambda config: (
+            "yolov8s-v006",
+            _Path("data/training/yolov8s-v006/weights/best.pt"),
+        ),
+    )
+    monkeypatch.setattr(cli_mod, "_require_ml", lambda: None)
+    def _unknown(name):
+        raise KeyError(name)
+
+    monkeypatch.setattr("frigate_learn.training.candidates.resolve", _unknown)
+
+    def _backend(weights, *, name=None, **kwargs):
+        return type(
+            "B",
+            (),
+            {
+                "name": name or _Path(weights).stem,
+                "predict": lambda self, path, confidence=0.25: [],
+            },
+        )()
+
+    monkeypatch.setattr(
+        "frigate_learn.evaluation.backends.UltralyticsBackend", _backend
+    )
+
+    def _bench(backend, examples, **kwargs):
+        evaluated.append(backend.name)
+        return type(
+            "R",
+            (),
+            {
+                "name": backend.name,
+                "map50": 0.9,
+                "recall": 0.8,
+                "latency_ms": 1.0,
+                "metrics": None,
+                "to_dict": lambda self: {"name": self.name},
+            },
+        )()
+
+    monkeypatch.setattr(
+        "frigate_learn.evaluation.benchmark.benchmark_candidate", _bench
+    )
+
+    cfg = tmp_path / "cfg.yaml"
+    make_config_file(cfg, CONFIG_BODY + 'evaluation:\n  candidates: ["yolov8s"]\n')
+    result = CliRunner().invoke(
+        cli,
+        [
+            "--config", str(cfg), "benchmark", "--candidate", "yolov8s-v006",
+            "--background", "background",
+        ],
+        env={**dbenv, "FRIGATE_LEARN_CONFIG": str(cfg)},
+    )
+    assert result.exit_code == 0, result.output
+    assert evaluated == ["yolov8s-v006"]
+    assert seen["names"] == ["yolov8s-v006"]

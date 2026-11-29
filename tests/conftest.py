@@ -17,6 +17,7 @@ def config(tmp_path) -> AppConfig:
     cfg.data.database = "frigate_learn.db"
     cfg.collection.concurrency = 2
     cfg.dataset.audited_only = False  # legacy annotation/recovery path by default
+    cfg.dataset.padding_negatives = False  # opted in per-test; keeps count assertions stable
     return cfg
 
 

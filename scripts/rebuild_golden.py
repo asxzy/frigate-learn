@@ -4,7 +4,7 @@ The golden is the curated detection ground-truth the benchmark/gate evaluate
 against, and it must live on the same distribution as training: the stored
 region-crop images and their crop-space boxes. The benchmark's baseline is
 the model whose detections collected the data, so each golden label is the
-Frigate box the detector itself produced (stored crop-relative), for samples
+Frigate box the detector itself produced (stored region-normalised), for samples
 accepted as real objects (the ``verified`` flag set by past VLM verification
 passes, or the samples an audit KEEP decision endorses).
 
@@ -56,6 +56,16 @@ def main() -> None:
         action="store_true",
         help="include only samples whose audit decision is KEEP",
     )
+    parser.add_argument(
+        "--detector-labels",
+        action="store_true",
+        help="include every collected sample and label it with the Frigate "
+        "detection box, ignoring the verified flag and audit decisions. This "
+        "is the fallback curation the dataset builder already makes when "
+        "`dataset.audited_only` is false: it cannot separate real objects "
+        "from detector false positives, so the golden carries whatever "
+        "precision the collecting detector had.",
+    )
     args = parser.parse_args()
 
     config = load_config(Path(args.config))
@@ -78,7 +88,7 @@ def main() -> None:
         from frigate_learn.models import Sample
 
         query = session.query(Sample).filter(Sample.status == "collected")
-        if audit_keep is None:
+        if audit_keep is None and not args.detector_labels:
             query = query.filter(Sample.verified == 1)
         samples = query.order_by(Sample.created_at.asc()).all()
         for sample in samples:
@@ -116,6 +126,7 @@ def main() -> None:
         "samples": kept,
         "skipped": skipped,
         "audit_keep": bool(args.audit_keep),
+        "detector_labels": bool(args.detector_labels),
         "built_at": _now_iso(),
         "problems": problems,
     }

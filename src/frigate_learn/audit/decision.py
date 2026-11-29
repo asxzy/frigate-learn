@@ -18,12 +18,17 @@ Stage 2 (presence fallback), only when the stage-1 auditors do NOT all
 agree (and neither reader failed environmentally): the reader is asked the
 label-free presence question.
 
-  * reader says NO object AND SAM did not agree  => confirmed false
+  * reader says NO object                        => confirmed false
     positive: DROP ``verified_false_positive`` with failing condition
     ``object_present`` — this feeds the hard-negative exports and the
-    dataset builder's background samples.
-  * reader says NO object but SAM had agreed      => contradictory
-    evidence: DROP ``verification_failed``, never a hard negative.
+    dataset builder's background samples. The question names no label, so
+    the reader's verdict alone establishes that the base detector fired on
+    nothing. SAM vetoes it only when it actually *grounded* a region
+    (``sam_grounds_object``): prompted with the expected class SAM returns
+    a segment for almost any crop, so a sliver-sized mask is no evidence
+    that an object is there. Grounded SAM ⇒ DROP ``verification_failed`` /
+    ``ambiguous_presence``; ungrounded SAM ⇒ still a hard negative, with
+    ``ambiguous_presence`` recorded beside ``object_present``.
   * reader says an object IS present              => unresolved
     disagreement: DROP ``verification_failed``.
 
@@ -141,6 +146,27 @@ def sam_agrees(sam_result: SamResult | None, frigate_label: str) -> bool:
     return canonical_label(sam_result.class_name, [frigate_label]) == target
 
 
+def sam_grounds_object(sam_result: SamResult | None, ratio: float) -> bool:
+    """SAM actually grounded a region instead of hallucinating a sliver.
+
+    Prompted with the expected class, SAM returns a segment for almost any
+    crop, so its class agreement alone is not evidence that an object is
+    there. Only a mask covering ``ratio`` of the crop counts as grounding:
+    below that, a reader that reports nothing present is the better witness
+    and the crop is exported as a hard negative.
+
+    Measured on the audited store, masks above 2% of the crop were exactly
+    the crops a detector fires on at high confidence; below it, none were.
+    """
+    if not sam_result_is_valid(sam_result):
+        return False
+    mask = sam_result.mask
+    total = mask.height * mask.width
+    if total <= 0:
+        return False
+    return (mask.area / total) >= ratio
+
+
 def is_valid_training_sample(
     sam_result: SamResult | None,
     vlm_result: VlmResult | None,
@@ -167,6 +193,7 @@ def decide_sample(
     gates: GeometryThresholds | None = None,
     vlm_error: str | None = None,
     presence_error: str | None = None,
+    sam_grounding_ratio: float = 0.02,
 ) -> Decision:
     """Produce the final per-sample decision with a stable reason code.
 
@@ -203,6 +230,7 @@ def decide_sample(
             sam_agree=False,
             presence_error=presence_error,
             sam_result=None,
+            sam_grounding_ratio=sam_grounding_ratio,
         )
 
     if vlm_result is None:
@@ -270,6 +298,7 @@ def decide_sample(
         sam_agree=sam_agrees(sam_result, frigate_label),
         presence_error=presence_error,
         sam_result=sam_result,
+        sam_grounding_ratio=sam_grounding_ratio,
     )
 
 
@@ -280,6 +309,7 @@ def _presence_outcome(
     sam_agree: bool,
     presence_error: str | None,
     sam_result: SamResult | None,
+    sam_grounding_ratio: float,
 ) -> Decision:
     """Stage-2 resolution for a disagreement (SAM failed or auditors split)."""
     sam_class = sam_result.class_name if sam_result is not None else None
@@ -298,7 +328,7 @@ def _presence_outcome(
             sam_class=sam_class,
         )
     if not presence_result.object_present:
-        if sam_agree:
+        if sam_agree and sam_grounds_object(sam_result, sam_grounding_ratio):
             return Decision(
                 status="DROP",
                 reason=REASON_VERIFICATION_FAILED,
@@ -306,12 +336,15 @@ def _presence_outcome(
                 sam_class=sam_class,
                 failing_conditions=["ambiguous_presence"],
             )
+        conditions = ["object_present"]
+        if sam_agree:
+            conditions.append("ambiguous_presence")
         return Decision(
             status="DROP",
             reason=REASON_VERIFIED_FALSE_POSITIVE,
             frigate_label=frigate_label,
             sam_class=sam_class,
-            failing_conditions=["object_present"],
+            failing_conditions=conditions,
         )
     return Decision(
         status="DROP",

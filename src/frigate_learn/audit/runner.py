@@ -27,10 +27,10 @@ def build_adapter(input_path: Path, assume_crop: bool | None = None):
     (``annotations/manifest.json`` or ``manifest.json`` at the root).
 
     ``assume_crop`` forwards the collection mode to the DB adapter: crop-mode
-    data (``collection.region_crop``) stores boxes normalized to the stored
-    crop, and the DB does not record that fact, so the adapter must be told
-    via ``assume_crop=True`` (manifest datasets declare their own
-    coordinate space and ignore it).
+    data (``collection.image_domain`` in ``CROP_DOMAINS``) stores boxes
+    normalized to the stored crop, and the DB does not record that fact, so the
+    adapter must be told via ``assume_crop=True`` (manifest datasets declare
+    their own coordinate space and ignore it).
     """
     from .adapter import FrigateDatabaseAdapter, ManifestDatasetAdapter
 
@@ -88,22 +88,66 @@ def build_reconciler(audit):
     ``audit.models.decider.enabled`` selects the on-device decider-2b-vision
     model instead of the oMLX VLM endpoint; both return the same
     ``VlmResult`` verdict shape, so the decision engine is identical.
+    ``audit.models.systemone.enabled`` selects the oMLX SystemOne
+    typed-decision endpoint as the primary reader, optionally keeping the
+    oMLX VLM as a second opinion when a typed answer is undecided
+    (``systemone.fallback``). ``audit.reader: opencode_vlm`` selects the
+    opencode subagent reader instead of the oMLX VLM server.
     """
+    reader = getattr(audit, "reader", "vlm")
+    if reader == "opencode_vlm":
+        from .opencode_vlm import build_reconciler as _build_opencode_reconciler
+
+        cfg = audit.opencode_vlm
+        return _build_opencode_reconciler(
+            model=cfg.model,
+            agent=cfg.agent,
+            timeout_seconds=cfg.timeout_seconds,
+            cwd=cfg.cwd,
+        )
+    if reader not in ("vlm", "systemone", "decider"):
+        raise AuditRunError(
+            f"unknown audit.reader {reader!r}; expected 'vlm', 'opencode_vlm', "
+            "'systemone' or 'decider'"
+        )
     if audit.decider.enabled:
         from .decider import DeciderReconciler
 
         return DeciderReconciler(model=audit.decider.model, max_side=audit.decider.max_side)
     from .vlm import build_reconciler as _build_reconciler
 
-    return _build_reconciler(
-        base_url=audit.vlm.base_url,
-        model=audit.vlm.model,
-        api_key=audit.vlm.api_key,
-        temperature=audit.vlm.temperature,
-        timeout_seconds=audit.vlm.timeout_seconds,
-        max_retries=audit.vlm.max_retries,
-        json_mode=audit.vlm.json_mode,
-    )
+    def _vlm():
+        return _build_reconciler(
+            base_url=audit.vlm.base_url,
+            model=audit.vlm.model,
+            api_key=audit.vlm.api_key,
+            temperature=audit.vlm.temperature,
+            timeout_seconds=audit.vlm.timeout_seconds,
+            max_retries=audit.vlm.max_retries,
+            json_mode=audit.vlm.json_mode,
+        )
+
+    if audit.systemone.enabled:
+        from .systemone import FallbackReconciler, SystemOneReconciler
+
+        primary = SystemOneReconciler(
+            base_url=audit.systemone.base_url,
+            model=audit.systemone.model,
+            api_key=audit.systemone.api_key,
+            timeout_seconds=audit.systemone.timeout_seconds,
+            max_retries=audit.systemone.max_retries,
+        )
+        if audit.systemone.fallback == "never":
+            return primary
+        return FallbackReconciler(
+            primary=primary,
+            secondary=_vlm(),
+            mode=audit.systemone.fallback,
+            band_low=audit.systemone.band_low,
+            band_high=audit.systemone.band_high,
+        )
+
+    return _vlm()
 
 
 def build_gates(audit):
@@ -139,7 +183,14 @@ def run_audit(
     if not in_path.exists():
         raise AuditRunError(f"input path does not exist: {in_path}")
 
-    adapter = build_adapter(in_path, assume_crop=config.collection.region_crop)
+    adapter = build_adapter(in_path, assume_crop=config.collection.assume_crop)
+    if len(adapter) == 0:
+        raise AuditRunError(
+            f"no auditable objects in {in_path}: the adapter for "
+            f"{type(adapter).__name__} yielded 0 samples. Check that "
+            "collection.image_domain names a crop domain and that the selected "
+            "annotation source actually has rows."
+        )
     sam_teacher = build_sam_teacher(audit)
     reconciler = build_reconciler(audit)
     gates = build_gates(audit)
@@ -158,6 +209,7 @@ def run_audit(
         training_root=trn_path,
         pipeline_version=audit.pipeline_version,
         gates=gates,
+        sam_grounding_ratio=audit.sam_grounding_ratio,
         hard_negatives_enabled=hn_enabled,
         negative_sampling_enabled=neg_enabled,
         samples_per_crop=neg_per_crop,
@@ -172,6 +224,8 @@ def run_audit(
         sam_only=sam_only,
         resume=resume,
         max_consecutive_vlm_errors=audit.max_consecutive_vlm_errors,
+        vlm_concurrency=audit.vlm_concurrency,
+        per_label_limit=dict(audit.per_label_limit),
     )
 
     stats = pipeline.run(options)

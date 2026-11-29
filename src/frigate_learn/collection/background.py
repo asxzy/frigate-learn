@@ -34,8 +34,11 @@ Invariants this module keeps:
   frames; a perceptual-hash threshold would collapse the whole camera into one
   tile, so the miner dedups on SHA-256 (configurable to ``none``).
 
-Provenance is appended to ``data/background/manifest.jsonl`` (one row per
-tile) instead of a new ``samples`` column, so no migration is needed.
+Provenance is appended to ``data/background/mined.jsonl`` (one row per tile)
+instead of a new ``samples`` column, so no migration is needed. It is kept
+apart from ``data/background/manifest.jsonl`` on purpose: that file is the
+frozen background *eval* set the deployment gate scores, and mining training
+tiles into it would silently move the gate's measurement.
 """
 
 from __future__ import annotations
@@ -175,10 +178,10 @@ class BackgroundMiner:
         progress: ProgressFn | None = None,
     ) -> BackgroundSummary:
         """Mine background tiles for the window; per-event failures are counted."""
-        if not self.config.collection.region_crop:
+        if self.config.collection.image_domain == "full_frame":
             raise ValueError(
-                "collection.background requires collection.region_crop: true — background "
-                "tiles must be cut in the detector's crop geometry, not full frames"
+                "collection.background requires a cropped image domain — background "
+                "tiles must be cut in the detector's region geometry, not full frames"
             )
         started = datetime.now(timezone.utc)
         summary = BackgroundSummary()
@@ -587,7 +590,7 @@ class BackgroundMiner:
         sample_id = str(uuid.uuid4())
         path = self._tile_path(camera, event.start_time, sample_id)
         path.parent.mkdir(parents=True, exist_ok=True)
-        image.save(path, quality=92)
+        image.save(path, format="PNG")
         digest = _sha256(path)
         if self.settings.dedup == "exact" and digest in (self._known_hashes or set()):
             path.unlink(missing_ok=True)
@@ -607,6 +610,7 @@ class BackgroundMiner:
                     source=BACKGROUND_SOURCE,
                     status="collected",
                     created_at=utcnow(),
+                    image_domain=self.config.collection.image_domain,
                 )
             )
             session.commit()
@@ -693,7 +697,7 @@ class BackgroundMiner:
 
     def _tile_path(self, camera: str, timestamp: float, sample_id: str) -> Path:
         day = datetime.fromtimestamp(timestamp, tz=timezone.utc).strftime("%Y%m%d")
-        return self.config.images_dir() / day / camera / f"{sample_id}.jpg"
+        return self.config.images_dir() / day / camera / f"{sample_id}.png"
 
     def _frame_path(self, camera: str, timestamp: float) -> Path:
         day = datetime.fromtimestamp(timestamp, tz=timezone.utc).strftime("%Y%m%d")
@@ -710,7 +714,8 @@ class BackgroundMiner:
         return str(path)
 
     def _append_manifest(self, record: dict) -> None:
-        path = self.config.background_dir() / "manifest.jsonl"
+        """Append mined-tile provenance, never the frozen eval manifest."""
+        path = self.config.background_dir() / "mined.jsonl"
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(record, sort_keys=True) + "\n")

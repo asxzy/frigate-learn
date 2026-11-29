@@ -10,8 +10,10 @@ from frigate_learn.evaluation.benchmark import CandidateResult
 from frigate_learn.evaluation.metrics import DetectionMetrics
 from frigate_learn.training.device import TorchProbe, resolve_device
 from frigate_learn.training.trainer import (
+    MIN_BATCH_FOR_GATE,
     Trainer,
     _safe_before_after,
+    _warn_small_batch,
     _write_before_after,
     evaluate_on_golden,
 )
@@ -196,7 +198,7 @@ def test_train_subset_keeps_yolo_path(config, db, monkeypatch):
 
     class FakeYOLO:
         def __init__(self, weights):
-            captured["weights"] = weights
+            captured.setdefault("weights", weights)
 
         def train(self, **kwargs):
             captured["kwargs"] = kwargs
@@ -336,3 +338,17 @@ def test_train_logs_the_resolved_device(config, db, monkeypatch, caplog):
     _run_with_probe(config, db, monkeypatch, TorchProbe(mps=True, mps_built=True))
     lines = [r.getMessage() for r in caplog.records if r.name == "frigate_learn"]
     assert any("training device device=mps requested=auto" in line for line in lines)
+
+
+def test_warn_small_batch_flags_a_batch_4_run(caplog):
+    caplog.set_level(logging.WARNING, logger="frigate_learn")
+    _warn_small_batch(4, 30)
+    messages = [r.getMessage() for r in caplog.records if r.name == "frigate_learn"]
+    assert any("small batch size" in m and "batch=4" in m for m in messages)
+    assert any("epochs_suggested=60" in m for m in messages)
+
+
+def test_warn_small_batch_is_silent_at_the_gate_batch(caplog):
+    caplog.set_level(logging.WARNING, logger="frigate_learn")
+    _warn_small_batch(MIN_BATCH_FOR_GATE, 30)
+    assert not [r for r in caplog.records if r.name == "frigate_learn"]

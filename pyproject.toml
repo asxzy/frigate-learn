@@ -39,6 +39,10 @@ audit = [
 ]
 ml = [
     "numpy>=1.26",
+    # Torch 2.15 brings faster MPS training kernels (channels-last conv2d
+    # backward, dropout, reflection/replication padding, upsampling backward).
+    # Requires macOS 15+ and Python 3.11+ on Apple Silicon.
+    "torch>=2.15",
     "ultralytics>=8.2",   # heavy: pulls torch; only needed on the training machine
 ]
 # Hailo Dataflow compiler lives on the training/compilation host, not pip'able.

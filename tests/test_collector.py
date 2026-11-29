@@ -19,6 +19,35 @@ from frigate_learn.frigate.reviews import parse_review
 from frigate_learn.models import Annotation, Sample
 
 
+def _frame_bytes(width=None, height=None, tag: str = "") -> bytes:
+    """A real, decodable frame — the detector domain opens and re-crops it.
+
+    ``tag`` varies the whole frame so distinct events are distinct to both the
+    SHA-256 and the perceptual hash; without it every frame is identical (which
+    is what the shared-frame merge test wants).
+    """
+    import io
+
+    from PIL import Image
+
+    size = (int(width or 64), int(height or 36))
+    colour = (30, 60, 90)
+    image = Image.new("RGB", size, colour)
+    if tag:
+        digest = hashlib.sha256(tag.encode()).digest()
+        colour = (digest[0], digest[1], digest[2])
+        image = Image.new("RGB", size, colour)
+        # a solid frame hashes the same for every colour under dhash (no
+        # luminance gradient), so add an edge at a tag-dependent position
+        edge = 1 + digest[1] % max(1, size[0] - 2)
+        for x in range(edge):
+            for y in range(size[1]):
+                image.putpixel((x, y), (255 - colour[0], 255 - colour[1], 255 - colour[2]))
+    buffer = io.BytesIO()
+    image.save(buffer, format="JPEG", quality=95)
+    return buffer.getvalue()
+
+
 class FakeFrigate:
     """Duck-typed stand-in for FrigateClient."""
 
@@ -48,10 +77,12 @@ class FakeFrigate:
             raise FrigateAPIError("boom", status_code=404, url=f"/api/events/{event_id}")
         return self.events[event_id]
 
-    def download_clean_snapshot(self, event_id: str, output_path, timestamp=None) -> str:
+    def download_clean_snapshot(
+        self, event_id: str, output_path, timestamp=None, width=None, height=None
+    ) -> str:
         dest = Path(output_path)
         dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(b"\xff\xd8\xff\xe0fakejpeg-" + event_id.encode())
+        dest.write_bytes(_frame_bytes(width, height, tag=event_id))
         self.downloads.append(("clean", event_id, dest, timestamp))
         return str(dest)
 
@@ -96,8 +127,12 @@ _MISSING = object()
 
 
 def _event(e_id: str, camera: str, label: str, start: float,
-           end_time: object = _MISSING, box=None, score: float = 0.9) -> dict:
+           end_time: object = _MISSING, box=None, score: float = 0.9,
+           region=None) -> dict:
     resolved_end = start + 60 if end_time is _MISSING else end_time
+    data: dict = {"score": score}
+    if region is not None:
+        data["region"] = region
     return {
         "id": e_id,
         "camera": camera,
@@ -110,17 +145,19 @@ def _event(e_id: str, camera: str, label: str, start: float,
         "has_clip": True,
         "has_snapshot": True,
         "box": box or [0.1, 0.2, 0.3, 0.6],
-        "data": {"score": score},
+        "data": data,
     }
 
 
 class SharedFrameFake(FakeFrigate):
     """Downloads a constant blob so distinct events share one exact frame."""
 
-    def download_clean_snapshot(self, event_id: str, output_path, timestamp=None) -> str:
+    def download_clean_snapshot(
+        self, event_id: str, output_path, timestamp=None, width=None, height=None
+    ) -> str:
         dest = Path(output_path)
         dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(b"\xff\xd8\xff\xe0fakejpeg-same-frame")
+        dest.write_bytes(_frame_bytes(width, height))
         self.downloads.append(("clean", event_id, dest, timestamp))
         return str(dest)
 
@@ -298,7 +335,15 @@ def test_labels_cameras_filters_passthrough(config, db):
     assert fake.last_kwargs["severity"] == ["alert"]
 
 
-def test_default_collects_region_crops_not_frames(config, db):
+def test_default_collects_the_detector_region(config, db):
+    """The default is what the detector is fed: the padded region canvas.
+
+    front is 1280x720 and the fixture box is xywh [0.1, 0.2, 0.3, 0.6], so the
+    region is 1.35 x 432 = 580 px centred on the box: (30, 70, 610, 650). That
+    fits inside the frame, so this canvas has no padding -- but it is still not
+    the snapshot crop (300/1.1, 320 px tall).
+    """
+    assert config.collection.image_domain == "detector_region"
     fake = FakeFrigate(
         reviews_raw=[_review("r1", "front", 200, ["e1"])],
         events_raw={"e1": _event("e1", "front", "person", 200)},
@@ -306,15 +351,198 @@ def test_default_collects_region_crops_not_frames(config, db):
     summary = Collector(config, db, client=fake).collect(from_ts=0)
     assert summary.new_samples == 1
     assert summary.new_annotations == 0
-    assert [d[0] for d in fake.downloads] == ["crop"]
+    # the frame is fetched whole (no server-side crop), at the detect resolution
+    assert [d[0] for d in fake.downloads] == ["clean"]
     with db.session() as s:
         row = s.query(Sample).one()
         attrs = s.query(Annotation).all()
-    assert attrs == []  # crop mode keeps one sample per event; boxes live on the sample
-    assert _crop_box(row) == _expected_crop_box()
+    assert attrs == []  # the box lives on the sample, as in crop mode
+
+    assert row.image_domain == "detector_region"
+    assert row.region_source == "derived"  # the fixture carries no data.region
+    assert (row.frame_width, row.frame_height) == (1280, 720)
+    assert (
+        row.region_x1,
+        row.region_y1,
+        row.region_x2,
+        row.region_y2,
+    ) == (0.0234375, 0.09722222222222222, 0.4765625, 0.9027777777777778)
+    assert _crop_box(row) == pytest.approx(
+        (0.16896551724137931, 0.1275862068965517, 0.8310344827586207, 0.8724137931034483)
+    )
+
     image = Path(row.image_path)
     assert image.is_file()
-    assert image.read_bytes().startswith(b"\xff\xd8\xff\xe0fakecrop-")
+    assert image.suffix == ".png"  # lossless: no second encode after the fetch
+    from PIL import Image as _Image
+
+    with _Image.open(image) as handle:
+        assert handle.size == (580, 580)
+
+
+def test_default_pads_the_region_black_when_it_overflows_the_frame(config, db):
+    """A frame-wide box yields a region bigger than the frame: black remainder.
+
+    1728x1728 on 1280x720 is 69.1% black -- the input the snapshot crop never
+    contained, and the reason the deployed model called black "cat".
+    """
+    fake = FakeFrigate(
+        reviews_raw=[_review("r1", "front", 200, ["e1"])],
+        events_raw={"e1": _event("e1", "front", "cat", 200, box=[0.0, 0.9, 1.0, 0.05])},
+    )
+    Collector(config, db, client=fake).collect(from_ts=0)
+    with db.session() as s:
+        row = s.query(Sample).one()
+    assert (row.region_x1, row.region_y1, row.region_x2, row.region_y2) == (
+        0.0,
+        0.0,
+        1.35,
+        2.4,
+    )
+    from PIL import Image as _Image
+
+    with _Image.open(Path(row.image_path)) as handle:
+        image = handle.convert("RGB")
+    assert image.size == (1728, 1728)
+    assert image.getpixel((10, 10)) != (0, 0, 0)  # frame pasted top-left
+    assert image.getpixel((1700, 1700)) == (0, 0, 0)  # remainder is black
+
+
+def test_data_region_from_the_api_is_used_verbatim(config, db):
+    """data.region is authoritative -- never recomputed from the box."""
+    fake = FakeFrigate(
+        reviews_raw=[_review("r1", "front", 200, ["e1"])],
+        events_raw={
+            "e1": _event(
+                "e1", "front", "cat", 200, box=[0.0, 0.9, 1.0, 0.05],
+                region=[0.0, 0.0, 0.5, 0.8888888888888888],
+            )
+        },
+    )
+    Collector(config, db, client=fake).collect(from_ts=0)
+    with db.session() as s:
+        row = s.query(Sample).one()
+    assert row.region_source == "api"
+    assert (
+        row.region_x1,
+        row.region_y1,
+        row.region_x2,
+        row.region_y2,
+    ) == (0.0, 0.0, 0.5, 0.8888888888888888)
+    from PIL import Image as _Image
+
+    with _Image.open(Path(row.image_path)) as handle:
+        assert handle.size == (640, 640)  # 0.5 * 1280
+
+
+class _GreyFrameFake(FakeFrigate):
+    """Serves a neutral-chroma frame so a conformance comparison can be exact.
+
+    The decoded frame is kept because the collector deletes its intermediate
+    JPEG; comparing against the bytes it actually received is what makes the
+    comparison exact rather than merely close.
+    """
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.served_rgb = None
+
+    def download_clean_snapshot(
+        self, event_id: str, output_path, timestamp=None, width=None, height=None
+    ) -> str:
+        import io
+
+        from PIL import Image
+
+        dest = Path(output_path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        image = Image.new("RGB", (int(width), int(height)), (128, 128, 128))
+        buffer = io.BytesIO()
+        image.save(buffer, format="JPEG", quality=95)
+        dest.write_bytes(buffer.getvalue())
+        with Image.open(dest) as handle:
+            self.served_rgb = handle.convert("RGB").copy()
+        self.downloads.append(("clean", event_id, dest, timestamp))
+        return str(dest)
+
+
+def test_stored_sample_is_the_tensor_frigate_would_feed_the_model(config, db):
+    """Acceptance test for docs/frigate-detector-preprocessing.md.
+
+    Replaying the recorded camera2 cat event through the collector must produce
+    the image Frigate's own ``yuv_crop_and_resize`` + ``yuv_region_2_rgb`` build
+    for the same frame and region. The served frame is neutral grey, so the two
+    are compared bit for bit and the only thing under test is the region
+    geometry: side, paste offset, and the black remainder.
+    """
+    np = pytest.importorskip("numpy")
+    pytest.importorskip("cv2")
+    from frigate_reference import region_2_rgb, to_yuv
+
+    frame_w, frame_h = 640, 360
+    region_px = (0, 0, 860, 860)
+    normalized = (
+        region_px[0] / frame_w,
+        region_px[1] / frame_h,
+        region_px[2] / frame_w,
+        region_px[3] / frame_h,
+    )
+    fake = _GreyFrameFake(
+        reviews_raw=[_review("r1", "deck", 200, ["e1"])],
+        events_raw={
+            "e1": _event(
+                "e1", "deck", "cat", 200,
+                box=[0.0, 0.90, 1.0, 0.05], region=list(normalized),
+            )
+        },
+        frame_sizes={"deck": (frame_w, frame_h)},
+    )
+    Collector(config, db, client=fake).collect(from_ts=0)
+
+    with db.session() as s:
+        row = s.query(Sample).one()
+    assert row.image_domain == "detector_region"
+    assert row.region_source == "api"
+    assert (row.frame_width, row.frame_height) == (frame_w, frame_h)
+
+    from PIL import Image
+
+    reference = region_2_rgb(to_yuv(np.asarray(fake.served_rgb)), region_px)
+    with Image.open(Path(row.image_path)) as handle:
+        stored = np.asarray(handle.convert("RGB"))
+
+    assert stored.shape == (860, 860, 3)
+    assert np.array_equal(reference, stored)
+
+
+def test_stored_label_is_region_normalized_not_frame_normalized(config, db):
+    """A frame-normalized label would train on the wrong pixels.
+
+    The recorded cat box spans almost the whole frame width, but the region is
+    860px tall on a 360px frame, so in region coordinates the box collapses into
+    the top 42% and the rest is the padding the object was detected next to. The
+    events API reports the box as xywh; the stored label is region xyxy.
+    """
+    frame_w, frame_h = 640, 360
+    normalized = (0.0, 0.0, 860 / frame_w, 860 / frame_h)
+    fake = FakeFrigate(
+        reviews_raw=[_review("r1", "deck", 200, ["e1"])],
+        events_raw={
+            "e1": _event(
+                "e1", "deck", "cat", 200,
+                box=[0.0, 0.90, 1.0, 0.05], region=list(normalized),
+            )
+        },
+        frame_sizes={"deck": (frame_w, frame_h)},
+    )
+    Collector(config, db, client=fake).collect(from_ts=0)
+    with db.session() as s:
+        row = s.query(Sample).one()
+
+    assert _crop_box(row) == pytest.approx(
+        (0.0, 0.90 * frame_h / 860, frame_w / 860, 0.95 * frame_h / 860), abs=1e-6
+    )
+    assert _crop_box(row) != pytest.approx((0.0, 0.90, 1.0, 0.95), abs=1e-3)
 
 
 def _crop_box(row) -> tuple[float, float, float, float]:

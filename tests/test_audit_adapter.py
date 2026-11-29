@@ -135,6 +135,19 @@ def test_manifest_duplicate_id_rejected(tmp_path):
         list(adapter.iter_objects())
 
 
+def test_manifest_iteration_is_repeatable(tmp_path):
+    _make_image(tmp_path / "images" / "a.jpg")
+    _make_image(tmp_path / "images" / "b.jpg")
+    _manifest(tmp_path, [
+        {"id": "a", "image": "a.jpg", "class_name": "person", "bbox": [1, 2, 3, 4]},
+        {"id": "b", "image": "b.jpg", "class_name": "car", "bbox": [1, 2, 3, 4]},
+    ])
+    adapter = ManifestDatasetAdapter(tmp_path)
+    assert len(adapter) == 2
+    assert [o.sample_id for o in adapter.iter_objects()] == ["a", "b"]
+    assert [o.sample_id for o in adapter.iter_objects()] == ["a", "b"]
+
+
 def test_manifest_missing_manifest_file(tmp_path):
     with pytest.raises(AdapterError, match="no manifest"):
         ManifestDatasetAdapter(tmp_path)

@@ -63,21 +63,49 @@ version Frigate pins (4.21.x in current Frigate images). DFC supported archs in
 
 ## The compile (what `deploy --real` does)
 
-Three DFC stages, run in the model dir (`calib.npy` is built from
-`calib_images` first — letterboxed to `imgsz`, float32 NHWC 0..1):
+The export is first cut at the Detect head's six final `cv2`/`cv3` convs
+(`<name>_headconv.onnx`, "the head cut" below), then three DFC stages run in
+the model dir (`calib.npy` is built from `calib_images` first — letterboxed to
+`imgsz`, float32 NHWC 0..1):
 
 ```bash
-hailo parser onnx best.onnx --net-name best --hw-arch hailo8 -y
+hailo parser onnx best_headconv.onnx --net-name best --hw-arch hailo8 -y
 hailo optimize best.har --hw-arch hailo8 --calib-set-path calib.npy \
     --model-script nms.alls --output-har-path best_optimized.har
 hailo compiler best_optimized.har --hw-arch hailo8 --output-dir .
 ```
 
-The `-y` flag at `parser` auto-detects the ultralytics-style detection head
-and appends `nms_postprocess(...)` to the stored model script, which `optimize`
-then applies. When auto-detection misses the head (fine-tuned renames, or the
-yolov9 RepConv-y variant), inject the NMS explicitly with a `--model-script` at
-the `optimize` stage as shown.
+`-y` at `parser` only answers "yes" to that stage's own prompts (a reparse, an
+end-node trim); it does **not** reliably append `nms_postprocess`. A fine-tuned
+head has been observed to go through a complete parse with the word NMS never
+appearing anywhere in the logs while `-y` still passes, and the HEF then
+compiles cleanly with raw tensor outputs.
+
+`deploy` therefore does not depend on auto-detection: it writes `nms.alls` +
+`nms_config.json` itself (from `imgsz`, the exported head's class count and
+`hailo.nms_meta_arch`) and passes `--model-script nms.alls` to `optimize`
+unconditionally, then checks the compiled HEF for the embedded NMS and fails the
+build when it is missing.
+
+### The head cut
+
+`nms_postprocess` decodes each stride's reg/cls conv pair and refuses a graph
+whose tail is the head's decode/reshape path:
+
+```text
+AllocatorScriptParserException: Error in the last layers of the model,
+expected conv but found depth_to_space layer.
+```
+
+`export_head_onnx` therefore extracts the graph at the six Detect-head convs
+(`cv2`/`cv3` per stride) with `onnx.utils.extract_model` and renames them
+`box8`/`cls8`/`box16`/`cls16`/`box32`/`cls32`, which is what the hand-built
+reference build (`data/models/yolov8s-nightly/export_hailo_head.py`) did by
+hand. The optimizer then produces one `postprocess` layer — `engine: cpu`,
+`meta_arch: yolov8`, `image_dims: [320, 320]`, `output_shapes: [[-1, 80, 5,
+100]]` — so the HEF exposes a single `*_nms_postprocess` stream instead of raw
+head tensors. When no `cv2`/`cv3` head is recognized the original graph is
+parsed unchanged, and the post-compile marker check is what catches it.
 
 `nms.alls` is a one-line model script that injects the detection-head NMS the
 Frigate detector needs:
@@ -140,6 +168,34 @@ hundred frames is plenty). Without it, `deploy --real` still compiles using
 random calibration data (`--use-random-calib-set`) but prints a loud warning —
 the HEF's quantized accuracy is untrustworthy.
 
+## Per-class confidence floors
+
+`deploy` records a per-class `min_confidence` in `manifest.json` and renders it
+as a commented `objects:` block in `frigate-detector.yml`. The numbers come
+from the last background pass (`benchmark --background`), which for each class
+finds the lowest floor that clears the measured false positives while staying
+inside the recall budget. The HEF itself carries one global NMS score threshold
+(`nms_scores_th`, 0.001 here), so this advice is **not** enforced by the model:
+it is where Frigate gates a class (`objects.filters.<label>.min_score` —
+anything below it is dropped before tracking), and frigate-learn deliberately
+does not write Frigate's config.
+
+Raise a class above the measurement with `hailo.class_min_confidence` when the
+background set does not cover what the operator actually sees:
+
+```yaml
+hailo:
+  class_min_confidence:
+    person: 0.65     # measured advice was 0.45; residual fires reach 0.43
+```
+
+The override replaces the calibrated floor for the named classes only, is
+printed at deploy time (`deploy confidence overridden`), and is recorded in the
+manifest so the shipped artifact and the recommended config agree. A
+detector-wide floor is only ever emitted for a single-class model; on a
+multi-class model every advice becomes a per-class `min_score`, because one
+class's floor must not raise every other class's.
+
 ## Verify before shipping
 
 - With a device attached (the NVR): `hailortcli run <hef>` or
@@ -179,13 +235,16 @@ the HEF's quantized accuracy is untrustworthy.
   emulation; quantization is CPU-only inside it. Acceptable for a one-shot;
   for regular runs, use an x86-64 Linux box.
 - **HEF loads but detections are garbage / zero events:** a raw-tensor HEF with
-  no embedded NMS. Embedding happens only when `nms_postprocess` is applied at
-  the **optimize** stage (`--model-script nms.alls`, or `-y` auto-detection
-  carried through to optimize). Injecting it only to `hailo compiler` silently
+  no embedded NMS. `deploy` rejects those before writing the manifest (it greps
+  the compiled HEF for `HAILO_NET_FLOW_YOLOV8_NMS`), so this now only reaches
+  Frigate through a HEF built by some other route — including the pre-fix builds
+  that took `-y` for an NMS guarantee. Embedding happens only when
+  `nms_postprocess` is applied at the **optimize** stage
+  (`--model-script nms.alls`). Injecting it only to `hailo compiler` silently
   produces a separate external postprocess ONNX that HailoRT 4.21 (Frigate's
-  pinned runtime) ignores — the HEF exposes six conv output streams instead of
-  one `*_nms_postprocess`. Confirm with `create_infer_model(hef).outputs`: you
-  want one `[40080]`-shaped output, not six `(40,40,64/80)`-style tensors.
+  pinned runtime) ignores — the HEF exposes raw head streams instead of one
+  `*_nms_postprocess`. Confirm with `create_infer_model(hef).outputs`: you want
+  one `[40080]`-shaped output, not conv tensors.
   DFC 3.34 emits net-flow metadata (`nms_metadata`, engine `cpu`) only when the
   NMS is in the HAR before compile — the compiled HAR's stored alls should read
   `nms_postprocess("{har}", meta_arch=yolov8)` and loading it via ClientRunner

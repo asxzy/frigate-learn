@@ -84,6 +84,11 @@ cp config.example.yaml config.yaml
 # --include-unaudited reverts to the raw Frigate detections stored at collection.
 .venv/bin/frigate-learn dataset build v003
 
+# extend an existing full dataset with newly collected samples (the default
+# audited-only build would shrink it to the KEEP subset): both flags restore
+# the Frigate-label path used for the large baseline versions.
+.venv/bin/frigate-learn dataset build v004 --include-unverified --include-unaudited
+
 # missed-object discovery: motion buckets with no collected sample
 .venv/bin/frigate-learn discover --days 1
 

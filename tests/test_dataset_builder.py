@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import random
 
+import pytest
 import yaml
 from PIL import Image
 
@@ -35,6 +37,7 @@ def _seed_bare_sample(config, db, sample_id="s2"):
             Sample(
                 id=sample_id, camera="front", timestamp=200.0, event_id="e2",
                 frame_index=0, image_path=str(img), status="collected",
+                image_domain="detector_region",
                 frigate_label="person", created_at=utcnow(),
             )
         )
@@ -51,6 +54,7 @@ def _seed_sample(config, db, sample_id="s1", verified=True):
             Sample(
                 id=sample_id, camera="front", timestamp=100.0, event_id="e1",
                 frame_index=0, image_path=str(img), status="collected",
+                image_domain="detector_region",
                 frigate_label="person", created_at=utcnow(),
             )
         )
@@ -180,7 +184,8 @@ def _seed_multi_box(config, db, sample_id="s1", verified=True, boxes=None, event
             Sample(
                 id=sample_id, camera="front", timestamp=sample_id_hash(sample_id),
                 event_id=f"e{sample_id}", frame_index=0, image_path=str(img),
-                status="collected", frigate_label=boxes[0][0], created_at=utcnow(),
+                status="collected", image_domain="detector_region",
+                frigate_label=boxes[0][0], created_at=utcnow(),
             )
         )
         s.flush()
@@ -333,16 +338,21 @@ def test_builder_label_filter_routes_through_annotations(config, db, tmp_path):
     assert by_truck.images_written == 0
 
 
-def _seed_crop_metadata_sample(config, db, sample_id="s9", label="person", box=True):
+def _seed_crop_metadata_sample(config, db, sample_id="s9", label="person", box=True, noise_seed=None):
     img_dir = config.images_dir() / "20260901" / "front"
     img_dir.mkdir(parents=True, exist_ok=True)
     img = img_dir / f"{sample_id}.jpg"
-    Image.new("RGB", (320, 320), (60, 60, 60)).save(img)
+    if noise_seed is None:
+        Image.new("RGB", (320, 320), (60, 60, 60)).save(img)
+    else:
+        rng = random.Random(noise_seed)
+        Image.frombytes("RGB", (64, 64), bytes(rng.randrange(256) for _ in range(64 * 64 * 3))).save(img)
     with db.session() as s:
         s.add(
             Sample(
                 id=sample_id, camera="front", timestamp=300.0, event_id=f"e{sample_id}",
                 frame_index=0, image_path=str(img), status="collected",
+                image_domain="detector_region",
                 frigate_label=label,
                 frigate_x1=0.1 if box else None,
                 frigate_y1=0.1 if box else None,
@@ -397,8 +407,8 @@ def test_builder_recovery_yields_to_existing_annotations(config, db, tmp_path):
     assert rows[0].split()[0] == "15"  # cat only; the frigate person box is not re-added
 
 
-def _seed_audit_decision(config, db, sample_id="s9", status="KEEP", label="cat", sam_box=None, failing_conditions=None):
-    _seed_crop_metadata_sample(config, db, sample_id=sample_id, label=label)
+def _seed_audit_decision(config, db, sample_id="s9", status="KEEP", label="cat", sam_box=None, failing_conditions=None, noise_seed=None):
+    _seed_crop_metadata_sample(config, db, sample_id=sample_id, label=label, noise_seed=noise_seed)
     decision_dir = config.resolve(config.audit.output) / sample_id
     decision_dir.mkdir(parents=True, exist_ok=True)
     payload = {
@@ -530,11 +540,25 @@ def test_builder_hard_negatives_opt_out(config, db, tmp_path):
     assert summary.skipped_no_box == 1
 
 
-def test_builder_hard_negatives_requires_audited_only(config, db, tmp_path):
+def test_builder_hard_negatives_work_on_frigate_label_path(config, db, tmp_path):
+    """A verified false positive is negative evidence even when positives come
+    from the Frigate detector rows (the path used to extend a full dataset)."""
     _seed_audit_decision(config, db, sample_id="s9", status="DROP", label="person",
                          failing_conditions=["object_present"])
     summary = DatasetBuilder(config, db).build("v001", audited_only=False, hard_negatives=True)
-    assert summary.images_written == 0
+    assert summary.images_written == 1
+    assert summary.hard_negatives == 1
+
+
+def test_builder_keeps_unconfirmed_drop_on_frigate_label_path(config, db, tmp_path):
+    """A DROP without confirmed no-object evidence is uncertainty, not a
+    negative verdict: the extended Frigate-label path keeps it as a positive."""
+    _seed_audit_decision(config, db, sample_id="s9", status="DROP", label="person",
+                         failing_conditions=["presence_confirmed"])
+    summary = DatasetBuilder(config, db).build(
+        "v001", audited_only=False, verified_only=False, hard_negatives=True
+    )
+    assert summary.images_written == 1
     assert summary.hard_negatives == 0
 
 
@@ -550,16 +574,21 @@ def test_builder_hard_negatives_ignore_labels_filter(config, db, tmp_path):
     assert [r["sample_id"] for r in records] == ["s8"]
 
 
-def _seed_background_sample(config, db, sample_id, source="background", camera="cat_cam", ts=400.0):
+def _seed_background_sample(config, db, sample_id, source="background", camera="cat_cam", ts=400.0, color=(30, 30, 30), noise_seed=None):
     img_dir = config.images_dir() / "20260901" / camera
     img_dir.mkdir(parents=True, exist_ok=True)
     img = img_dir / f"{sample_id}.jpg"
-    Image.new("RGB", (320, 320), (30, 30, 30)).save(img)
+    if noise_seed is None:
+        Image.new("RGB", (320, 320), color).save(img)
+    else:
+        rng = random.Random(noise_seed)
+        Image.frombytes("RGB", (64, 64), bytes(rng.randrange(256) for _ in range(64 * 64 * 3))).save(img)
     with db.session() as s:
         s.add(
             Sample(
                 id=sample_id, camera=camera, timestamp=ts, event_id=None,
                 frame_index=0, image_path=str(img), status="collected",
+                image_domain="detector_region",
                 source=source, created_at=utcnow(),
             )
         )
@@ -570,7 +599,9 @@ def test_builder_background_negatives_written_train_only(config, db, tmp_path):
     _seed_audit_decision(config, db, sample_id="s9", status="KEEP", label="cat",
                          sam_box=(16.0, 32.0, 160.0, 240.0))
     _seed_background_sample(config, db, "b1")
-    summary = DatasetBuilder(config, db).build("v001", audited_only=True, background_ratio=1.0)
+    summary = DatasetBuilder(config, db).build(
+        "v001", audited_only=True, background_ratio=1.0, padding_negatives=False
+    )
     assert summary.images_written == 2
     assert summary.background_negatives == 1
     assert summary.hard_negatives == 0
@@ -595,6 +626,39 @@ def test_builder_background_negatives_cap(config, db, tmp_path):
     summary = DatasetBuilder(config, db).build("v002", audited_only=True, background_ratio=1.0)
     assert summary.background_negatives == 1
     assert summary.skipped_cap == 4
+
+
+def test_builder_background_negatives_drop_near_duplicates(config, db, tmp_path):
+    for i in range(4):
+        _seed_audit_decision(config, db, sample_id=f"s{i}", status="KEEP", label="cat",
+                             sam_box=(16.0, 32.0, 160.0, 240.0), noise_seed=100 + i)
+    for i in range(4):
+        _seed_background_sample(config, db, f"b{i}", ts=400.0 + i)
+    summary = DatasetBuilder(config, db).build("v001", audited_only=True, background_ratio=1.0)
+    assert summary.background_negatives == 1
+    assert summary.skipped_dup == 3
+
+
+def test_builder_background_negatives_keep_distinct_tiles(config, db, tmp_path):
+    for i in range(4):
+        _seed_audit_decision(config, db, sample_id=f"s{i}", status="KEEP", label="cat",
+                             sam_box=(16.0, 32.0, 160.0, 240.0), noise_seed=100 + i)
+    for i in range(4):
+        _seed_background_sample(config, db, f"b{i}", ts=400.0 + i, noise_seed=i)
+    summary = DatasetBuilder(config, db).build("v001", audited_only=True, background_ratio=1.0)
+    assert summary.background_negatives == 4
+    assert summary.skipped_dup == 0
+
+
+def test_builder_background_negatives_dedup_is_per_camera(config, db, tmp_path):
+    for i in range(2):
+        _seed_audit_decision(config, db, sample_id=f"s{i}", status="KEEP", label="cat",
+                             sam_box=(16.0, 32.0, 160.0, 240.0), noise_seed=100 + i)
+    _seed_background_sample(config, db, "b0", ts=400.0, camera="cam_a")
+    _seed_background_sample(config, db, "b1", ts=401.0, camera="cam_b")
+    summary = DatasetBuilder(config, db).build("v001", audited_only=True, background_ratio=1.0)
+    assert summary.background_negatives == 2
+    assert summary.skipped_dup == 0
 
 
 def test_builder_background_negatives_opt_out(config, db, tmp_path):
@@ -626,10 +690,109 @@ def test_builder_background_negatives_ignore_labels_filter(config, db, tmp_path)
                          sam_box=(16.0, 32.0, 160.0, 240.0))
     _seed_background_sample(config, db, "b1")
     summary = DatasetBuilder(config, db).build(
-        "v001", audited_only=True, labels=["car"], background_ratio=1.0
+        "v001", audited_only=True, labels=["car"], background_ratio=1.0,
+        padding_negatives=False,
     )
     assert summary.images_written == 2  # the car KEEP, plus the class-agnostic negative
     assert summary.background_negatives == 1
+
+
+def test_builder_padding_negatives_written_train_only(config, db, tmp_path):
+    _seed_audit_decision(config, db, sample_id="s9", status="KEEP", label="cat",
+                         sam_box=(16.0, 32.0, 160.0, 240.0))
+    for i in range(4):
+        _seed_background_sample(config, db, f"b{i}", ts=400.0 + i)
+    summary = DatasetBuilder(config, db).build(
+        "v001", audited_only=True, background_ratio=1.0,
+        padding_negatives=True, padding_ratio=10.0
+    )
+    assert summary.padding_negatives >= 1
+    assert summary.background_negatives == 1
+    assert summary.images_written == 2 + summary.padding_negatives
+    target = config.datasets_dir() / "v001"
+    records = list(iter_manifest(target / "manifest.jsonl"))
+    padding = [r for r in records if r["source"] in ("padding_negative", "degenerate_negative")]
+    assert len(padding) == summary.padding_negatives
+    assert all(r["split"] == "train" for r in padding)
+    assert all(r["labels"] == [] for r in padding)
+    for r in padding:
+        label = target / "labels" / "train" / f"{r['sample_id']}.txt"
+        assert label.read_text(encoding="utf-8") == ""
+    build = json.loads((target / "build.json").read_text(encoding="utf-8"))
+    assert build["padding_ratio"] == 10.0
+    assert build["summary"]["padding_negatives"] == summary.padding_negatives
+
+
+def test_builder_padding_negatives_opt_out(config, db, tmp_path):
+    _seed_audit_decision(config, db, sample_id="s9", status="KEEP", label="cat",
+                         sam_box=(16.0, 32.0, 160.0, 240.0))
+    _seed_background_sample(config, db, "b1")
+    summary = DatasetBuilder(config, db).build(
+        "v001", audited_only=True, background_ratio=1.0, padding_negatives=False
+    )
+    assert summary.padding_negatives == 0
+    assert summary.images_written == 2
+    records = list(iter_manifest(config.datasets_dir() / "v001" / "manifest.jsonl"))
+    assert {r["source"] for r in records} == {"frigate", "background_negative"}
+
+
+def test_builder_padding_negatives_respect_their_own_cap(config, db, tmp_path):
+    _seed_audit_decision(config, db, sample_id="s9", status="KEEP", label="cat",
+                         sam_box=(16.0, 32.0, 160.0, 240.0))
+    for i in range(4):
+        _seed_background_sample(config, db, f"b{i}", ts=400.0 + i)
+    summary = DatasetBuilder(config, db).build(
+        "v001", audited_only=True, background_ratio=1.0,
+        padding_negatives=True, padding_ratio=2.0
+    )
+    assert summary.background_negatives == 1
+    assert summary.padding_negatives == 2
+    assert summary.images_written == 4
+
+
+def test_builder_padding_canvases_never_come_from_probe_pool(config, db, tmp_path):
+    """A padded probe must never be an input the candidate trained on."""
+    _seed_audit_decision(config, db, sample_id="s9", status="KEEP", label="cat",
+                         sam_box=(16.0, 32.0, 160.0, 240.0))
+    from frigate_learn.dataset.padding import PROBE_POOL, padding_pool
+
+    probe_ids, train_ids = [], []
+    for i in range(12):
+        sample_id = f"tile{i:04d}zzzz"
+        _seed_background_sample(config, db, sample_id, ts=400.0 + i)
+        (probe_ids if padding_pool(sample_id) == PROBE_POOL else train_ids).append(sample_id)
+    assert probe_ids and train_ids
+
+    summary = DatasetBuilder(config, db).build(
+        "v001", audited_only=True, background_ratio=1.0,
+        padding_negatives=True, padding_ratio=100.0
+    )
+    assert summary.padding_negatives > 0
+    target = config.datasets_dir() / "v001"
+    records = list(iter_manifest(target / "manifest.jsonl"))
+    canvas_names = [r["sample_id"] for r in records
+                    if r["source"] == "padding_negative"]
+    assert canvas_names
+    for probe in probe_ids:
+        assert not any(name.startswith(f"pad_{probe[:8]}_") for name in canvas_names)
+    train_prefixes = {f"pad_{t[:8]}_" for t in train_ids}
+    assert any(name.startswith(p) for p in train_prefixes for name in canvas_names)
+
+
+def test_builder_padding_negatives_emit_solids_without_tiles(config, db, tmp_path):
+    """Solids and blanks need no mined tile, so an empty pool still gets them."""
+    _seed_audit_decision(config, db, sample_id="s9", status="KEEP", label="cat",
+                         sam_box=(16.0, 32.0, 160.0, 240.0))
+    summary = DatasetBuilder(config, db).build(
+        "v001", audited_only=True, padding_negatives=True, padding_ratio=10.0
+    )
+    assert summary.background_negatives == 0
+    assert summary.padding_negatives > 0
+    assert summary.images_written == 1 + summary.padding_negatives
+    records = list(iter_manifest(config.datasets_dir() / "v001" / "manifest.jsonl"))
+    sources = {r["source"] for r in records}
+    assert "degenerate_negative" in sources
+    assert "padding_negative" not in sources
 
 
 def test_builder_max_images_caps_written(config, db, tmp_path):
@@ -645,3 +808,57 @@ def test_builder_max_images_caps_written(config, db, tmp_path):
     assert len(records) == 2
     build = json.loads((config.datasets_dir() / "v001" / "build.json").read_text(encoding="utf-8"))
     assert build["max_images"] == 2
+
+
+def _set_domain(config, db, sample_id, domain):
+    with db.session() as s:
+        row = s.get(Sample, sample_id)
+        row.image_domain = domain
+        s.commit()
+
+
+def test_builder_refuses_samples_without_a_recorded_domain(config, db):
+    """Rows collected before the alignment cannot be placed; do not guess."""
+    _seed_sample(config, db, sample_id="s1")
+    _set_domain(config, db, "s1", None)
+    with db.session() as s:
+        assert s.get(Sample, "s1").image_domain is None
+
+    with pytest.raises(ValueError, match="image_domain"):
+        DatasetBuilder(config, db).build("v001", verified_only=False)
+
+
+def test_builder_refuses_a_mixed_domain_version(config, db):
+    _seed_sample(config, db, sample_id="s1")
+    _seed_bare_sample(config, db, sample_id="s2")
+    _set_domain(config, db, "s1", "detector_region")
+    _set_domain(config, db, "s2", "snapshot_crop")
+
+    with pytest.raises(ValueError, match="mixes image domains"):
+        DatasetBuilder(config, db).build("v001", verified_only=False)
+
+
+def test_builder_records_the_domain_in_manifest_and_build_json(config, db):
+    _seed_sample(config, db, sample_id="s1")
+    _seed_bare_sample(config, db, sample_id="s2")
+    DatasetBuilder(config, db).build("v001", verified_only=True)
+    records = list(iter_manifest(config.datasets_dir() / "v001" / "manifest.jsonl"))
+    assert records
+    assert {r["image_domain"] for r in records} == {"detector_region"}
+    build = json.loads(
+        (config.datasets_dir() / "v001" / "build.json").read_text(encoding="utf-8")
+    )
+    assert build["image_domain"] == "detector_region"
+    assert build["summary"]["image_domain"] == "detector_region"
+
+
+def test_builder_mixed_domain_override_is_explicit(config, db):
+    _seed_sample(config, db, sample_id="s1")
+    _seed_bare_sample(config, db, sample_id="s2")
+    _set_domain(config, db, "s1", "detector_region")
+    _set_domain(config, db, "s2", "snapshot_crop")
+    summary = DatasetBuilder(config, db).build(
+        "v001", verified_only=False, allow_mixed_domain=True
+    )
+    assert summary.images_written >= 1
+    assert summary.image_domain is None  # an override cannot claim one domain

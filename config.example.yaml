@@ -3,6 +3,15 @@
 # (optionally provided by .env). Never put real secrets in this file.
 
 # --- Which classes does this deployment care about? -------------------------
+# Under label_space=coco80 this list is also the trainable mask (frozen-head
+# fine-tuning): only these cls rows receive gradient, so a class that
+# hallucinates on background can only be learned down by listing it here —
+# background negatives are empty labels, i.e. negative targets for that row.
+# Reach for `deploy`'s calibrated min_confidence first: it costs no retrain
+# whenever the offending class has no golden GT (recall cost is then zero).
+# Unfreezing is the in-model fix for the other case, and it is not free:
+# two negative-only rows bought background fp/img 0.087 -> 0.0 at the price of
+# 110 golden FPs and 3.3 mAP50-95 (v007 -> v008, control v009 = v007 exactly).
 classes:
   - person
   - car
@@ -99,8 +108,9 @@ training:
                              # the resolver an M-series Mac trains on CPU. "mps" forces
                              # Apple Metal, "cuda:0"/"cpu" pin explicitly; an
                              # unavailable request warns and falls back to auto.
-                             # Benchmarks ignore "auto" and keep the ultralytics
-                             # choice so gate latency stays comparable.
+                             # Benchmarks ignore "auto"; pin "mps" explicitly if the
+                             # gate's latency envelope is meant to be measured on the
+                             # accelerator rather than on cpu.
   freeze: null                # freeze first N backbone layers (usually null/10)
   project: null               # output dir for runs (default: data/training)
   seed: 1234
@@ -160,6 +170,12 @@ deployment:
   # measurement is reported, never treated as a pass.
   max_background_fp_per_image: null   # e.g. 0.02
   background_fp_by_class: {}          # e.g. {cat: 0}
+  # Absolute cap on detections across the degenerate-input probes (pure black,
+  # uniform fills, and object-free tiles pasted into an oversized region with
+  # the detector's black out-of-frame padding). No object can exist in any
+  # probe, so the only correct count is 0; null disables the check. Scored by
+  # `frigate-learn benchmark` into degenerate-results.json.
+  max_degenerate_detections: null     # e.g. 0
 
 # P12 - Hailo ONNX -> HEF compile (see docs/hailo-deploy.md). Compilation runs
 # host-side and never needs a Hailo device. The Dataflow Compiler runs only on
@@ -170,6 +186,15 @@ hailo:
   calib_images: null           # dir of camera frames (.jpg/.png) for quantization; null -> random calib fallback
   calib_samples: 64
   interactive: false           # non-interactive DFC: auto-accept NMS/reparse prompts
+  nms_meta_arch: "yolov8"      # nms_postprocess meta_arch (family of the trained model)
+  # Per-class floors written into the deploy manifest, merged on top of the
+  # floors calibrated from the mined background set. Raise a class here when its
+  # residual fires sit under the measured advice but still above what the
+  # operator wants to see; recorded in manifest.json and rendered into the
+  # commented `objects:` block of frigate-detector.yml. Example:
+  #   class_min_confidence:
+  #     person: 0.65
+  class_min_confidence: null
 
 # Versioned dataset build behavior (used by `run` and the webapp).
 dataset:
@@ -179,6 +204,11 @@ dataset:
   background_negatives: true   # mined background tiles + Frigate-marked false-positive
                               # events become train-only empty-label images
   background_ratio: 0.25       # those negatives, as a fraction of emitted positives
+  padding_negatives: true      # padded detector-domain canvases (solids, letterbox fill,
+                               # blown-out, all-pad, object-free tiles in a real oversized
+                               # region) become train-only empty-label images: the inputs
+                               # the snapshot path cannot produce
+  padding_ratio: 0.5           # their own cap, independent of background_ratio
 
 # P13 - what `frigate-learn run` (and the nightly cron) executes.
 # Pipeline: collect → collect-background → build → benchmark-before → train →
@@ -209,12 +239,20 @@ automation:
 audit:
   pipeline_version: 1            # bump to invalidate all cached decisions
   max_consecutive_vlm_errors: 5  # abort when the reader server is down this many samples in a row
+  # Blind reader: vlm (oMLX server), opencode_vlm (opencode subagent), systemone, decider
+  reader: "opencode_vlm"
+  vlm_concurrency: 8             # parallel reader questions; SAM stays serial
+  per_label_limit: {}            # e.g. {cat: 400} to audit a troublesome class first
   input: "data"                  # dataset root containing frigate.db + images/ or annotations/manifest.json
   output: "audit"                # per-sample caches + decisions + provenance
   training: "training_audit"     # exported positives/hard negatives + classes.txt
   # labels: []                   # empty = audit every label in the DB; set to a copy of
                                  # top-level `classes:` to only audit labels the builder can emit
   hard_negatives_enabled: false  # export reader-confirmed false positives as hard negatives
+  # SAM only vetoes such a negative when its mask covers at least this fraction of
+  # the crop: prompted with the expected class SAM segments anything, so a sliver
+  # is no evidence that an object is really there.
+  sam_grounding_ratio: 0.02
   negative_sampling_enabled: false
   samples_per_crop: 0            # optional in-crop random background negatives
   models:
@@ -244,6 +282,11 @@ audit:
       timeout_seconds: 180.0
       max_retries: 2
       json_mode: true
+    opencode_vlm:
+      model: "asxzy/mimo-v2.6-flash-free"
+      agent: "general"
+      timeout_seconds: 180.0
+      cwd: ""                    # repo root; empty = current directory
   geometry:
     # Deterministic quality gates on the SAM result. All defaults are
     # opt-in disabled: they only record metrics, never reject. Validate

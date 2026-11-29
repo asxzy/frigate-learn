@@ -2,10 +2,11 @@
 
 KEEP only when SAM agrees AND the stage-1 reader agrees (label_agrees +
 box_covers_object) AND the optional geometry gates pass. When the
-stage-1 auditors do not all agree, stage 2 (presence) resolves: confirmed
-no-object + SAM not agreeing => hard negative (verified_false_positive);
-anything else => DROP; stage-2/reader transport failures => PENDING. No
-auto-relabeling, no UNCERTAIN bucket.
+stage-1 auditors do not all agree, stage 2 (presence) resolves: no
+object => hard negative (verified_false_positive) unless SAM grounded
+the crop (sam_grounding_ratio), which stays an unresolved
+verification_failed; object present => DROP; stage-2/reader transport
+failures => PENDING. No auto-relabeling, no UNCERTAIN bucket.
 """
 
 from __future__ import annotations
@@ -192,9 +193,25 @@ def test_bbox_not_covering_drops_via_stage2():
     assert is_valid_training_sample(_sam_result(), vlm, "person") is False
 
 
-def test_contradictory_sam_agree_stage2_no_object_is_not_hard_negative():
-    """SAM grounded the label but stage 2 says no object: contradictory
-    evidence => DROP verification_failed, never a hard negative."""
+def test_ungrounded_sam_agree_stage2_no_object_is_hard_negative():
+    """SAM agrees with the label but its mask covers a sliver of the crop.
+    Prompted with the expected class SAM segments something on any crop, so an
+    ungrounded agreement does not veto the negative — only records it."""
+    sam = _sam_result(mask=_mask(block=(0, 0, 1, 1)))
+    vlm = _vlm(label_agrees=False)
+    decision = decide_sample(
+        sam, vlm, _presence(object_present=False), _geometry(), "person"
+    )
+    assert decision.status == "DROP"
+    assert decision.reason == REASON_VERIFIED_FALSE_POSITIVE
+    assert "object_present" in decision.failing_conditions
+    assert "ambiguous_presence" in decision.failing_conditions
+
+
+def test_grounded_sam_agree_stage2_no_object_is_not_hard_negative():
+    """SAM agrees AND grounds a real region of the crop while the reader says
+    the box is empty: a genuine contradiction, which must never be trained as
+    background."""
     sam = _sam_result()
     vlm = _vlm(label_agrees=False)
     decision = decide_sample(

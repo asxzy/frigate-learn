@@ -18,7 +18,7 @@ from pathlib import Path
 import click
 
 from . import __version__
-from .collection.collector import CollectSummary, Collector
+from .collection.collector import Collector, CollectSummary
 from .config import AppConfig, load_config
 from .db import Database
 from .logutil import JobLogTailHandler, configure_logging, get_logger, info
@@ -200,7 +200,7 @@ def collect(
     """Collect review/event data from Frigate into the local dataset."""
     config = _load_config(ctx)
     if no_region_crop:
-        config.collection.region_crop = False
+        config.collection.set_image_domain("full_frame")
 
     now = datetime.now(timezone.utc).timestamp()
     if from_arg is not None:
@@ -353,7 +353,7 @@ def collect_background(
     for camera, count in sorted(summary.per_camera.items()):
         click.echo(f"  {camera:<24} {count}")
     root = config.background_dir()
-    click.echo(f"Background set: {root} (manifest.jsonl, {summary.stored} new tiles)")
+    click.echo(f"Background set: {root} (mined.jsonl, {summary.stored} new tiles)")
     if summary.error:
         raise click.ClickException(f"background mining failed: {summary.error}")
 
@@ -468,6 +468,8 @@ def dataset() -> None:
 @click.option("--no-hard-negatives", is_flag=True, help="Suppress VLM-confirmed false-positive crops (default: train-only empty-label images when audited-only).")
 @click.option("--no-background-negatives", is_flag=True, help="Suppress mined background tiles and Frigate-marked false-positive events (default: train-only empty-label images, capped by --background-ratio).")
 @click.option("--background-ratio", type=float, default=None, help="Background negatives as a fraction of emitted positives (default: dataset.background_ratio).")
+@click.option("--no-padding-negatives", is_flag=True, help="Suppress padded detector-domain canvases (default: train-only empty-label images, capped by --padding-ratio).")
+@click.option("--padding-ratio", type=float, default=None, help="Padding negatives as a fraction of emitted positives (default: dataset.padding_ratio).")
 @click.option("--max-per-class", type=int, default=None)
 @click.option("--max-images", type=int, default=None, help="Stop after N emitted images (deterministic first-N of the sorted rows).")
 @click.option("--seed", default=None)
@@ -488,6 +490,8 @@ def dataset_build(
     no_hard_negatives: bool,
     no_background_negatives: bool,
     background_ratio: float | None,
+    no_padding_negatives: bool,
+    padding_ratio: float | None,
     max_per_class: int | None,
     max_images: int | None,
     seed: str | None,
@@ -509,6 +513,8 @@ def dataset_build(
         hard_negatives=not no_hard_negatives,
         background_negatives=not no_background_negatives,
         background_ratio=background_ratio,
+        padding_negatives=not no_padding_negatives,
+        padding_ratio=padding_ratio,
         max_per_class=max_per_class,
         max_images=max_images,
         seed=seed,
@@ -519,6 +525,7 @@ def dataset_build(
     click.echo(
         f"Built {version}: total={summary.total} written={summary.images_written} "
         f"hn={summary.hard_negatives} bg={summary.background_negatives} "
+        f"pad={summary.padding_negatives} "
         f"verified={summary.verified} "
         f"skipped(no_box={summary.skipped_no_box} "
         f"class={summary.skipped_class} cap={summary.skipped_cap} "
@@ -726,7 +733,10 @@ def benchmark(
             continue
         _require_ml()
         backend = UltralyticsBackend(
-            weights, imgsz=config.training.image_size, device=config.training.device
+            weights,
+            imgsz=config.training.image_size,
+            device=config.training.device,
+            name=name,
         )
         results.append(
             benchmark_candidate(
@@ -781,6 +791,71 @@ def benchmark(
             ),
             golden=golden,
         )
+    _degenerate_benchmark(
+        config,
+        names=[r.name for r in results],
+        conf_floor=config.evaluation.background_conf_floor,
+    )
+
+
+def _degenerate_benchmark(config, *, names, conf_floor):
+    """Score the degenerate probes: inputs that provably contain no object.
+
+    Kept separate from the background pass because it exercises a different
+    regime. The background set is mined through the snapshot path, which clips at
+    the frame edge and never pads, so it structurally cannot contain the black
+    out-of-frame padding Frigate's detector is fed whenever a region does not fit
+    inside the frame. Pure black and object-free tiles pasted into a real
+    oversized region can, and a model that fires on them has a defect no golden
+    or background number will show.
+    """
+    from .evaluation.backends import UltralyticsBackend
+    from .evaluation.benchmark import weights_for
+    from .evaluation.degenerate import (
+        build_probe_set,
+        evaluate_degenerate,
+        probe_tiles,
+    )
+    from .evaluation.degenerate import (
+        results_to_json as degenerate_to_json,
+    )
+
+    size = config.training.image_size
+    root = config.resolve(config.data.root, "degenerate")
+    probes, probe_set = build_probe_set(
+        root, size, probe_tiles(config.background_set_dir())
+    )
+
+    _require_ml()
+    metrics = []
+    for name in names:
+        try:
+            weights = weights_for(name, config)
+        except KeyError as exc:
+            raise click.ClickException(str(exc)) from exc
+        backend = UltralyticsBackend(
+            weights,
+            imgsz=size,
+            device=config.training.device,
+            name=name,
+        )
+        metrics.append(
+            evaluate_degenerate(
+                backend, probes, conf_floor=conf_floor, probe_set=probe_set
+            )
+        )
+    out_path = config.resolve(config.data.root, "degenerate-results.json")
+    degenerate_to_json(metrics, out_path)
+    for m in metrics:
+        verdict = "clean" if m.total_detections == 0 else "FIRES"
+        click.echo(
+            f"[degenerate] {m.name:<10} detections={m.total_detections} "
+            f"probes={m.images} set={m.probe_set_id} {verdict}"
+        )
+        for probe, counts in m.offending().items():
+            detail = ", ".join(f"{k}={v}" for k, v in sorted(counts.items()))
+            click.echo(f"    {probe}: {detail}")
+    click.echo(f"Wrote {out_path}")
 
 
 def _background_benchmark(config, *, set_name, names, conf_floor, recall_budget, golden):
@@ -790,12 +865,12 @@ def _background_benchmark(config, *, set_name, names, conf_floor, recall_budget,
     trustworthy: a threshold is only worth recommending if it costs no real
     detections, and only the golden set knows what the real detections are.
     """
+    from .evaluation.backends import UltralyticsBackend
     from .evaluation.background import (
         BackgroundSet,
         evaluate_background,
-        results_to_json as background_to_json,
     )
-    from .evaluation.backends import UltralyticsBackend
+    from .evaluation.background import results_to_json as background_to_json
     from .evaluation.benchmark import weights_for
 
     if set_name is None:
@@ -879,6 +954,8 @@ class _DryBackend:
 @click.option("--freeze", type=int, default=None)
 @click.option("--dry-run", "dry_run", flag_value=True, default=True, help="Dry-run (default).")
 @click.option("--real", "dry_run", flag_value=False, help="Actually train (needs ultralytics).")
+@click.option("--low-resource", is_flag=True, default=False,
+              help="Limit torch threads and dataloader workers to keep the machine responsive.")
 @click.pass_context
 def train(
     ctx: click.Context,
@@ -891,6 +968,7 @@ def train(
     mps: bool,
     freeze: int | None,
     dry_run: bool,
+    low_resource: bool,
 ) -> None:
     """Train MODEL on a built DATASET_VERSION (e.g. yolov8n v001)."""
     from .training.trainer import Trainer
@@ -907,7 +985,7 @@ def train(
     result = Trainer(config, database).train(
         model, dataset_version,
         epochs=epochs, imgsz=imgsz, batch=batch, device=device, freeze=freeze,
-        dry_run=dry_run,
+        dry_run=dry_run, low_resource=low_resource,
     )
     click.echo(f"model={result.model_name} version={result.dataset_version}")
     click.echo(f"out={result.output_dir}")
@@ -925,8 +1003,9 @@ def train(
 def gate(ctx: click.Context, results_path: str | None, baseline: str) -> None:
     """Evaluate benchmark results against the deployment envelope; record verdicts."""
     from .evaluation.benchmark import results_from_json
+    from .evaluation.degenerate import current_probe_set_id
     from .evaluation.gate import evaluate_gate, record_deployment
-    from .run import _load_background
+    from .run import _load_background, _load_degenerate
 
     config = _load_config(ctx)
     database = _db(config)
@@ -936,14 +1015,23 @@ def gate(ctx: click.Context, results_path: str | None, baseline: str) -> None:
     if not results:
         raise click.ClickException(f"no results in {path}")
     baseline_result = next((r for r in results if r.name == baseline), None)
+    probe_set = current_probe_set_id(config.background_set_dir())
     for r in results:
         ref = baseline_result if r.name != baseline else None
+        background = _load_background(config, {}, r.name)
+        degenerate = _load_degenerate(config, {}, r.name)
         res = evaluate_gate(
-            r, config.deployment, ref, background=_load_background(config, {}, r.name)
+            r,
+            config.deployment,
+            ref,
+            background=background,
+            degenerate=degenerate,
+            expected_probe_set=probe_set,
         )
         record_deployment(
             config, database, r, res, version=r.version,
-            background=_load_background(config, {}, r.name),
+            background=background,
+            degenerate=degenerate,
         )
         click.echo(f"[{'PASS' if res.passed else 'FAIL'}] {r.name}" + ("  (baseline)" if r.name == baseline else ""))
         for reason in res.reasons:

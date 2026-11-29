@@ -26,6 +26,8 @@ detected as stale and re-read on the next ``--resume``.
 
 from __future__ import annotations
 
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -62,6 +64,33 @@ class PipelineAbort(RuntimeError):
 
 
 @dataclass
+class ObjectPlan:
+    """Everything the main thread prepared for one sample's reader questions."""
+
+    obj: Any
+    sample_dir: Path
+    expected_hash: str
+    sam_key: str
+    vlm_key: str
+    crop: Any
+    sam_result: Any
+    geometry: Any
+    error_kind: str | None
+    outcome: str | None
+    sam_error: Any = None
+
+
+@dataclass
+class ReaderAnswers:
+    """Verdicts returned by the reader for one sample."""
+
+    vlm_result: Any = None
+    vlm_error: str | None = None
+    presence: Any = None
+    presence_error: str | None = None
+
+
+@dataclass
 class PipelineOptions:
     limit: int | None = None
     classes: list[str] = field(default_factory=list)
@@ -69,6 +98,8 @@ class PipelineOptions:
     sam_only: bool = False
     resume: bool = False
     max_consecutive_vlm_errors: int = 5
+    vlm_concurrency: int = 1
+    per_label_limit: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass
@@ -139,12 +170,14 @@ class AuditPipeline:
     training_root: Path
     pipeline_version: int = 1
     gates: GeometryThresholds = field(default_factory=GeometryThresholds)
+    sam_grounding_ratio: float = 0.02
     hard_negatives_enabled: bool = False
     negative_sampling_enabled: bool = False
     samples_per_crop: int = 0
 
     _effective_ontology: list[str] | None = field(default=None, init=False)
     _last_sample_id: str | None = field(default=None, init=False)
+    _sam_lock: threading.Lock = field(default_factory=threading.Lock, init=False)
 
     def run(self, options: PipelineOptions | None = None) -> AuditStats:
         """Process the whole dataset; returns aggregated stats."""
@@ -163,41 +196,18 @@ class AuditPipeline:
             sam_only=options.sam_only,
             hard_negatives=self.hard_negatives_enabled,
             vlm_model=getattr(self.reconciler, "settings", None) and getattr(self.reconciler.settings, "model", ""),
+            vlm_concurrency=options.vlm_concurrency,
+            per_label_limit=options.per_label_limit,
         )
-        for obj in self.adapter.iter_objects():
-            label = obj.class_name
-            if options.classes and label not in options.classes:
-                continue
-            if options.limit is not None and processed_count >= options.limit:
-                break
-            stats.total += 1
-            cs = stats.class_stats(label)
-            outcome = self._process_object(obj, options, stats, cs)
-            logutil.info(
-                "sample",
-                sample=obj.sample_id[:12],
-                label=label,
-                outcome=outcome,
-                done=processed_count,
-                total=stats.total,
+        objects = self._select_objects(options)
+        if options.vlm_concurrency <= 1:
+            processed_count, consecutive_vlm_errors = self._run_serial(
+                objects, options, stats, processed_count, consecutive_vlm_errors
             )
-            if outcome == "cached":
-                stats.cached_skipped += 1
-                continue
-            if outcome == "image_fail":
-                stats.image_fail += 1
-                continue
-            processed_count += 1
-            if outcome == "sam_only":
-                continue
-            if outcome == "pending":
-                consecutive_vlm_errors += 1
-                if consecutive_vlm_errors >= options.max_consecutive_vlm_errors:
-                    raise PipelineAbort(
-                        "aborting after " + str(consecutive_vlm_errors) + " consecutive VLM transport failures (last sample " + str(self._last_sample_id) + "; VLM server down?"
-                    )
-            else:
-                consecutive_vlm_errors = 0
+        else:
+            processed_count, consecutive_vlm_errors = self._run_parallel(
+                objects, options, stats, processed_count, consecutive_vlm_errors
+            )
         rate = stats.accepted / stats.processed if stats.processed else 0.0
         logutil.info(
             "audit run finished",
@@ -212,6 +222,126 @@ class AuditPipeline:
             acceptance_rate=round(rate, 4),
         )
         return stats
+
+    def _select_objects(self, options: PipelineOptions) -> list:
+        """Filter objects by class, global limit and per-label caps.
+
+        Labels named in ``per_label_limit`` are visited first (the "trouble
+        some" classes operators want more of), and the rest follow in adapter
+        order. A limit of zero excludes a label entirely; a label absent from
+        the map has no cap. The global limit counts objects visited after
+        filtering, so caps and the limit compose predictably.
+        """
+        selected: list = []
+        priority = list(options.per_label_limit)
+        buckets: dict[str, list] = {label: [] for label in priority}
+        rest: list = []
+        for obj in self.adapter.iter_objects():
+            label = obj.class_name
+            if options.classes and label not in options.classes:
+                continue
+            if label in buckets:
+                cap = options.per_label_limit[label]
+                if cap <= 0 or len(buckets[label]) >= cap:
+                    continue
+                buckets[label].append(obj)
+            else:
+                rest.append(obj)
+        for label in priority:
+            selected.extend(buckets[label])
+        selected.extend(rest)
+        if options.limit is not None:
+            selected = selected[: options.limit]
+        self._selection_counts = {label: len(buckets.get(label, [])) for label in priority}
+        return selected
+
+    def _account_outcome(
+        self, obj, outcome: str, stats: AuditStats, cs: dict[str, int], done: int
+    ) -> str:
+        self._last_sample_id = obj.sample_id
+        logutil.info(
+            "sample",
+            sample=obj.sample_id[:12],
+            label=obj.class_name,
+            outcome=outcome,
+            done=done,
+            total=stats.total,
+        )
+        if outcome == "cached":
+            stats.cached_skipped += 1
+        elif outcome == "image_fail":
+            stats.image_fail += 1
+        elif outcome not in ("sam_only", "accepted", "dropped", "pending"):
+            raise RuntimeError(f"unknown pipeline outcome {outcome!r}")
+        return outcome
+
+    def _run_serial(
+        self, objects: list, options: PipelineOptions, stats: AuditStats,
+        processed_count: int, consecutive_vlm_errors: int,
+    ) -> tuple[int, int]:
+        for obj in objects:
+            stats.total += 1
+            cs = stats.class_stats(obj.class_name)
+            outcome = self._process_object(obj, options, stats, cs)
+            self._account_outcome(obj, outcome, stats, cs, processed_count)
+            if outcome in ("cached", "image_fail", "sam_only"):
+                continue
+            processed_count += 1
+            consecutive_vlm_errors = (
+                consecutive_vlm_errors + 1 if outcome == "pending" else 0
+            )
+            if consecutive_vlm_errors >= options.max_consecutive_vlm_errors:
+                raise PipelineAbort(
+                    "aborting after " + str(consecutive_vlm_errors)
+                    + " consecutive VLM transport failures (last sample "
+                    + str(obj.sample_id) + "; reader server down?"
+                )
+        return processed_count, consecutive_vlm_errors
+
+    def _run_parallel(
+        self, objects: list, options: PipelineOptions, stats: AuditStats,
+        processed_count: int, consecutive_vlm_errors: int,
+    ) -> tuple[int, int]:
+        """Run SAM on the main thread and reader questions in worker threads.
+
+        MLX SAM deadlocks when called from a non-main thread, so preparation
+        (image load, hash, SAM, geometry, render, cache checks) and finalisation
+        (decision, cache writes, exports, stats) stay on the main thread. Only
+        the reader's ``agree``/``presence`` subprocess calls run concurrently.
+        """
+        plans: list[tuple] = []
+        for obj in objects:
+            stats.total += 1
+            cs = stats.class_stats(obj.class_name)
+            plan = self._prepare_object(obj, options, stats, cs)
+            if plan.outcome is not None:
+                self._account_outcome(obj, plan.outcome, stats, cs, processed_count)
+                continue
+            plans.append((obj, cs, plan))
+
+        with ThreadPoolExecutor(max_workers=options.vlm_concurrency) as pool:
+            futures = {
+                pool.submit(self._reader_questions, plan): (obj, cs, plan)
+                for obj, cs, plan in plans
+            }
+            for future in as_completed(futures):
+                obj, cs, plan = futures[future]
+                reader = future.result()
+                outcome = self._finish_object(obj, plan, reader, options, stats, cs)
+                self._account_outcome(obj, outcome, stats, cs, processed_count)
+                if outcome in ("cached", "image_fail", "sam_only"):
+                    continue
+                processed_count += 1
+                consecutive_vlm_errors = (
+                    consecutive_vlm_errors + 1 if outcome == "pending" else 0
+                )
+                if consecutive_vlm_errors >= options.max_consecutive_vlm_errors:
+                    raise PipelineAbort(
+                        "aborting after " + str(consecutive_vlm_errors)
+                        + " consecutive VLM transport failures (last sample "
+                        + str(obj.sample_id) + "; reader server down?"
+                    )
+        return processed_count, consecutive_vlm_errors
 
     def _apply_ontology_filter(self, options: PipelineOptions) -> list[str] | None:
         if not options.ontology:
@@ -248,129 +378,155 @@ class AuditPipeline:
         stats: AuditStats,
         class_stats: dict[str, int],
     ) -> str:
-        """Process one object; returns outcome tag for the stats loop."""
+        """Process one object end to end (serial path)."""
+        plan = self._prepare_object(obj, options, stats, class_stats)
+        if plan.outcome is not None:
+            return plan.outcome
+        reader = self._reader_questions(plan)
+        return self._finish_object(obj, plan, reader, options, stats, class_stats)
+
+    def _prepare_object(
+        self,
+        obj: FrigateObject,
+        options: PipelineOptions,
+        stats: AuditStats,
+        class_stats: dict[str, int],
+    ) -> "ObjectPlan | None":
+        """Load, hash, SAM and cache-check one object on the calling thread."""
         self._last_sample_id = obj.sample_id
         sample_dir = self.audit_root / obj.sample_id
         sam_key = self.sam_teacher.model_key
         vlm_key = getattr(self.reconciler, "vlm_key", "") or "vlm"
-        overrides = load_overrides(self.audit_root)
 
         try:
             crop = Image.open(obj.image_path).convert("RGB")
         except OSError:
             stats.image_fail += 1
-            return "image_fail"
+            return ObjectPlan(obj, self.audit_root / obj.sample_id, "", "", "",
+                              None, None, None, None, "image_fail")
 
         image_hash = cache.content_hash(np.asarray(crop))
         expected_hash = cache.sample_hash(
-            image_hash,
-            obj.class_name,
-            obj.bbox,
-            sam_key,
-            vlm_key,
+            image_hash, obj.class_name, obj.bbox, sam_key, vlm_key,
             self.pipeline_version,
         )
 
         if options.resume and not options.sam_only:
             final = cache.load_decision(
-                sample_dir,
-                expected_hash,
-                sam_key,
-                vlm_key,
-                self.pipeline_version,
+                sample_dir, expected_hash, sam_key, vlm_key, self.pipeline_version
             )
             if final is not None and not self._cached_sam_failure_stale(final) \
                     and not self._cached_vlm_stale(final):
                 self._account_final(final, stats, class_stats)
-                return "cached"
+                return ObjectPlan(obj, sample_dir, expected_hash, sam_key, vlm_key,
+                                  crop, None, None, None, "cached")
 
         sam_result, sam_error = self._run_sam(
             crop, obj, sample_dir, expected_hash, sam_key, sam_only=options.sam_only
         )
         class_stats["processed"] += 1
 
-        presence: PresenceVerdict | None = None
-        presence_error: str | None = None
-        vlm_result: VlmResult | None = None
-        vlm_error: str | None = None
-        error_kind: str | None = None
-        geometry = None
-
         if sam_result is None:
             stats.sam_fail += 1
             class_stats["sam_fail"] += 1
-            vlm_error = "sam"
-            error_kind = (sam_error.kind if sam_error is not None else "run")
+            error_kind = sam_error.kind if sam_error is not None else "run"
             if error_kind != "import":
-                self._ensure_vlm_input(
-                    crop, obj, sample_dir, expected_hash, sam_key,
-                )
-                presence, presence_error = self._run_presence(
-                    sample_dir, expected_hash, vlm_key,
-                )
-                if presence is not None:
-                    stats.vlm_calls += 1
-                    stats.presence_checks += 1
-        else:
-            stats.sam_ok += 1
-            geometry = compute_geometry(obj.bbox, sam_result.bbox, sam_result.mask)
-            self._ensure_reconciliation(
-                crop, obj, sam_result, sample_dir, expected_hash, sam_key
+                self._ensure_vlm_input(crop, obj, sample_dir, expected_hash, sam_key)
+            return ObjectPlan(
+                obj, sample_dir, expected_hash, sam_key, vlm_key, crop,
+                None, None, error_kind, None, sam_error=sam_error,
             )
-            if options.sam_only:
-                return "sam_only"
 
-            self._ensure_vlm_input(crop, obj, sample_dir, expected_hash, sam_key)
+        stats.sam_ok += 1
+        geometry = compute_geometry(obj.bbox, sam_result.bbox, sam_result.mask)
+        self._ensure_reconciliation(
+            crop, obj, sam_result, sample_dir, expected_hash, sam_key
+        )
+        if options.sam_only:
+            return ObjectPlan(obj, sample_dir, expected_hash, sam_key, vlm_key,
+                              crop, sam_result, geometry, None, "sam_only")
+        self._ensure_vlm_input(crop, obj, sample_dir, expected_hash, sam_key)
+        return ObjectPlan(obj, sample_dir, expected_hash, sam_key, vlm_key,
+                          crop, sam_result, geometry, None, None)
+
+    def _reader_questions(self, plan: "ObjectPlan") -> "ReaderAnswers":
+        """Ask the reader both stages; runs on a worker thread."""
+        obj = plan.obj
+        vlm_result: VlmResult | None = None
+        vlm_error: str | None = None
+        presence: PresenceVerdict | None = None
+        presence_error: str | None = None
+
+        if plan.sam_result is not None:
             vlm_result, vlm_error = self._run_vlm(
-                sample_dir, expected_hash, vlm_key, obj.class_name,
+                plan.sample_dir, plan.expected_hash, plan.vlm_key, obj.class_name
             )
+            needs_presence = (
+                vlm_result is not None
+                and not (
+                    sam_agrees(plan.sam_result, obj.class_name)
+                    and vlm_result.all_conditions_met
+                )
+            )
+        else:
+            needs_presence = plan.error_kind != "import"
+
+        if needs_presence:
+            presence, presence_error = self._run_presence(
+                plan.sample_dir, plan.expected_hash, plan.vlm_key
+            )
+        return ReaderAnswers(vlm_result, vlm_error, presence, presence_error)
+
+    def _finish_object(
+        self,
+        obj: FrigateObject,
+        plan: "ObjectPlan",
+        reader: "ReaderAnswers",
+        options: PipelineOptions,
+        stats: AuditStats,
+        class_stats: dict[str, int],
+    ) -> str:
+        """Apply the decision, write caches/exports and update stats."""
+        vlm_result, vlm_error = reader.vlm_result, reader.vlm_error
+        presence, presence_error = reader.presence, reader.presence_error
+        sam_result = plan.sam_result
+
+        if sam_result is None:
+            if presence is not None:
+                stats.vlm_calls += 1
+                stats.presence_checks += 1
+        else:
             if vlm_result is None:
                 if vlm_error != "transport":
                     stats.vlm_fail += 1
                     class_stats["vlm_fail"] += 1
             else:
                 stats.vlm_calls += 1
-                if not (
-                    sam_agrees(sam_result, obj.class_name)
-                    and vlm_result.all_conditions_met
-                ):
-                    presence, presence_error = self._run_presence(
-                        sample_dir, expected_hash, vlm_key,
-                    )
-                    if presence is not None:
-                        stats.vlm_calls += 1
-                        stats.presence_checks += 1
+                if presence is not None:
+                    stats.vlm_calls += 1
+                    stats.presence_checks += 1
 
         decision = decide_sample(
-            sam_result,
-            vlm_result,
-            presence,
-            geometry,
-            obj.class_name,
-            gates=self.gates,
-            vlm_error=vlm_error,
+            sam_result, vlm_result, presence, plan.geometry, obj.class_name,
+            gates=self.gates, vlm_error=vlm_error or ("sam" if sam_result is None else None),
             presence_error=presence_error,
+            sam_grounding_ratio=self.sam_grounding_ratio,
         )
+        overrides = load_overrides(self.audit_root)
         decision, override_meta = self._apply_override(
             decision, overrides.get(obj.sample_id)
         )
         provenance = build_provenance(
-            obj.sample_id,
-            obj,
-            expected_hash,
-            sam_result,
-            geometry,
-            vlm_result,
-            vlm_error,
-            decision,
-            error_kind=error_kind,
-            presence_result=presence,
-            presence_error=presence_error,
+            obj.sample_id, obj, plan.expected_hash, sam_result, plan.geometry,
+            vlm_result, vlm_error or ("sam" if sam_result is None else None),
+            decision, error_kind=plan.error_kind,
+            presence_result=presence, presence_error=presence_error,
         )
         if override_meta:
             provenance["override"] = override_meta
         self._save_decision(
-            sample_dir, expected_hash, sam_key, vlm_key, decision, provenance,
+            plan.sample_dir, plan.expected_hash, plan.sam_key, plan.vlm_key,
+            decision, provenance,
         )
 
         status = decision.status
@@ -378,9 +534,9 @@ class AuditPipeline:
             stats.agreements += 1
             stats.accepted += 1
             class_stats["accepted"] += 1
-            self._export_positive(obj, crop, decision, sam_result, provenance)
+            self._export_positive(obj, plan.crop, decision, sam_result, provenance)
             stats.hard_negatives_written += self._maybe_random_backgrounds(
-                obj, crop, expected_hash, sam_result, provenance
+                obj, plan.crop, plan.expected_hash, sam_result, provenance
             )
             return "accepted"
         if status == "PENDING":
@@ -394,7 +550,7 @@ class AuditPipeline:
         if decision.reason == REASON_VERIFIED_FALSE_POSITIVE:
             stats.verified_false_positives += 1
         if self.hard_negatives_enabled and self._is_hard_negative(decision):
-            self._write_hard_negative(obj, crop, provenance)
+            self._write_hard_negative(obj, plan.crop, provenance)
             stats.hard_negatives_written += 1
         return "dropped"
 
@@ -460,10 +616,11 @@ class AuditPipeline:
         cached = cache.load_sam_cache(sample_dir, expected_hash, sam_key)
         if cached is not None:
             return cached[0], None
-        try:
-            result = self.sam_teacher.predict(crop, obj.class_name, obj.bbox)
-        except SamTeacherError as exc:
-            return None, exc
+        with self._sam_lock:
+            try:
+                result = self.sam_teacher.predict(crop, obj.class_name, obj.bbox)
+            except SamTeacherError as exc:
+                return None, exc
         cache.save_sam_cache(sample_dir, expected_hash, sam_key, result)
         return result, None
 
@@ -597,9 +754,12 @@ class AuditPipeline:
     def _is_hard_negative(self, decision: Decision) -> bool:
         """A confirmed false positive: stage 2 found no object present.
 
-        Only the ``verified_false_positive`` reason carries the
-        ``object_present`` failing condition; contradictory and unresolved
-        disagreements are never exported as negatives.
+        The reader's label-free presence verdict is what carries the
+        ``object_present`` failing condition. SAM vetoes it only when its
+        mask grounds a real region of the crop (``sam_grounding_ratio``);
+        a prompted class match covering a sliver of the crop is no
+        evidence that an object is there. Unresolved disagreements
+        (stage 2 found an object) are never exported as negatives.
         """
         return "object_present" in decision.failing_conditions
 

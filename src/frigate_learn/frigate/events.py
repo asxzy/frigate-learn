@@ -4,8 +4,17 @@ The events endpoints return objects with (at least) ``id, camera, label,
 start_time, end_time, top_score, false_positive, zones, has_clip, has_snapshot,
 plus_id, sub_label, box, data``. As of Frigate 0.18 the box (``data.box``) is a
 normalized ``[x, y, w, h]`` list in [0,1] — parse_event normalizes it to
-``[x1, y1, x2, y2]`` so consumers never see the wh format.
-``data`` holds ``score`` (final confidence), ``region``, etc.
+``[x1, y1, x2, y2]`` so consumers never see the wh format. ``data`` holds
+``score`` (final confidence), ``region``, etc.
+
+``data.region`` is the region the detector actually ran on. Frigate stores it
+with the same ``to_relative_box`` helper as the box, so it arrives as normalized
+``[x, y, w, h]`` and is converted to ``[x1, y1, x2, y2]`` here on exactly the
+same terms. It is the authoritative source for rebuilding the detector input: the
+region is sized from the tracker's velocity-extrapolated estimate box unioned
+across its cluster, so it is NOT recoverable from ``data.box``. It is promoted to
+:attr:`Event.region` because every detector-domain consumer needs it and
+re-parsing the raw dict is how that gets missed.
 """
 
 from __future__ import annotations
@@ -34,6 +43,7 @@ class Event:
     sub_label: str | None = None
     plus_id: str | None = None
     box: Box = None
+    region: Box = None
     data: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -60,6 +70,30 @@ def _optional_box(value: Any) -> Box:
     return (x1, y1, x1 + w, y1 + h)
 
 
+def _optional_region(value: Any) -> Box:
+    """``data.region`` is a normalized ``[x, y, w, h]``, same as ``data.box``.
+
+    Frigate stores it with ``to_relative_box`` (``frigate/util/builtin.py``),
+    which returns ``(x/W, y/H, w/W, h/H)`` — the same xywh form as the box, so it
+    needs the same conversion. Reading it as xyxy is silently wrong whenever the
+    region's x origin is non-zero: it drops the origin off the x extent and crops
+    that much off the right-hand side of the detector's actual input.
+
+    ``calculate_region`` always returns a square in pixels, which is what makes
+    this detectable: under the xywh reading every real region round-trips to a
+    square, under an xyxy reading only the ones that happen to start at x=0 do.
+    """
+    if not isinstance(value, (list, tuple)) or len(value) != 4:
+        return None
+    region = tuple(_optional_float(v) for v in value)
+    if any(v is None for v in region):
+        return None
+    x1, y1, w, h = region  # type: ignore[misc]
+    if w <= 0 or h <= 0:
+        return None
+    return (x1, y1, x1 + w, y1 + h)
+
+
 def parse_event(raw: Mapping[str, Any]) -> Event:
     data = raw.get("data") or {}
     if not isinstance(data, dict):
@@ -81,6 +115,7 @@ def parse_event(raw: Mapping[str, Any]) -> Event:
         sub_label=raw.get("sub_label"),
         plus_id=raw.get("plus_id"),
         box=box,
+        region=_optional_region(data.get("region")),
         data=data,
     )
 

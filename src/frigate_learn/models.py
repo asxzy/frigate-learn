@@ -40,6 +40,22 @@ class Sample(Base):
     frigate_y1: Mapped[float | None] = mapped_column(Float, nullable=True)
     frigate_x2: Mapped[float | None] = mapped_column(Float, nullable=True)
     frigate_y2: Mapped[float | None] = mapped_column(Float, nullable=True)
+    # The detector region the image was cut from, normalized xyxy against the
+    # detect frame, verbatim from the events API. Stored because the region is
+    # sized from the tracker's estimate box unioned over its cluster and is NOT
+    # recoverable from the detection box. NULL on rows collected before the
+    # detector-domain alignment, which is how those rows are held out of builds.
+    region_x1: Mapped[float | None] = mapped_column(Float, nullable=True)
+    region_y1: Mapped[float | None] = mapped_column(Float, nullable=True)
+    region_x2: Mapped[float | None] = mapped_column(Float, nullable=True)
+    region_y2: Mapped[float | None] = mapped_column(Float, nullable=True)
+    frame_width: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    frame_height: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Coordinate space of the stored image: detector_region | snapshot_crop |
+    # full_frame | legacy_unknown. A dataset may not mix them.
+    image_domain: Mapped[str | None] = mapped_column(Text, nullable=True, index=True)
+    # api = data.region came from Frigate; derived = recomputed from the box.
+    region_source: Mapped[str | None] = mapped_column(Text, nullable=True)
     status: Mapped[str] = mapped_column(Text, nullable=False, default="collected")
     created_at: Mapped[str] = mapped_column(Text, nullable=False, default=utcnow)
 

@@ -4,17 +4,21 @@ Curates an existing Frigate detection dataset into YOLO training material
 without touching the Frigate vocabulary. For every stored detection crop the
 pipeline runs a **two-stage auditor agreement protocol**:
 
-* **Stage 1 (verification).** SAM 3.1 (MLX) and a blind reader (oMLX VLM,
-  or the on-device decider-2b-vision model) are each asked whether the box
-  actually contains the Frigate label. SAM ground-truths the label inside
+* **Stage 1 (verification).** SAM 3.1 (MLX) and a blind reader (an opencode
+  subagent by default; the on-device decider-2b-vision model or the retired
+  oMLX VLM endpoint are selectable alternatives) are each asked whether the
+  box actually contains the Frigate label. SAM ground-truths the label inside
   the box; the reader answers the strict question `label_agrees` +
   `box_covers_object`. A sample is KEEP only when **all auditors agree** and
   the deterministic geometry gates pass.
 * **Stage 2 (presence fallback).** Only when the stage-1 auditors do *not*
   all agree, the reader is asked the label-free question *is any object
-  present?* A confirmed "no object" (SAM found nothing either) is a
-  **confirmed false positive**: the crop becomes a **hard negative**. Any
-  other disagreement is a DROP.
+  present?* A confirmed "no object" is a **confirmed false positive**: the
+  crop becomes a **hard negative** — unless SAM actually *grounded* a
+  region of the crop. SAM is prompted with the expected class, so it
+  segments something on any crop; only a mask covering
+  `sam_grounding_ratio` of it counts as grounding. Any other
+  disagreement is a DROP.
 
 The protocol never enumerates the label vocabulary — the reader is never
 shown a list of candidate classes — so the audit is independent of how many
@@ -40,7 +44,16 @@ negatives.
 
 `run` options: `--input`, `--output`, `--training-output`, `--resume`,
 `--limit N`, `--class <name>` (repeatable), `--sam-only` (never calls the
-VLM), `--stats-json`, `--no-hard-negatives`, `--negative-samples N`.
+reader), `--vlm-concurrency N` (parallel reader questions), `--per-label-limit
+<label>=N` (repeatable; capped labels are audited first), `--stats-json`,
+`--no-hard-negatives`, `--negative-samples N`.
+
+Reader questions are expensive (each is a fresh, archived opencode session),
+so they run concurrently: `vlm_concurrency` workers each process one sample's
+SAM + reader + decision, with the local MLX SAM serialised behind a lock.
+`per_label_limit` caps how many samples of a given class enter the audit —
+useful to spend the budget on a troublesome class first; the global `--limit`
+then applies to the capped, priority-ordered set.
 `stats <audit-dir>` rebuilds the aggregate report from existing
 `decision.json` files without re-running any model.
 
@@ -86,7 +99,11 @@ inputs declare their own coordinate space and are unaffected).
 ```yaml
 audit:
   pipeline_version: 4            # bump to invalidate all caches
-  max_consecutive_vlm_errors: 5  # abort when the VLM server stays down
+  max_consecutive_vlm_errors: 5  # abort when the reader fails this many samples in a row
+  vlm_concurrency: 8             # parallel reader questions; SAM stays serial (MLX)
+  per_label_limit:               # cap samples per label; listed labels are audited first
+    cat: 400                     # 0 excludes a label entirely
+  reader: "opencode_vlm"         # vlm | opencode_vlm | systemone | decider
   input: "data"
   output: "audit"                # per-sample caches + decisions + provenance
   training: "training_audit"     # positive/ + hard_negative/ + classes.txt
@@ -94,6 +111,7 @@ audit:
                                  # copy of `classes:` to only audit labels the
                                  # dataset builder can emit (saves reader calls)
   hard_negatives_enabled: false  # export reader-confirmed false positives
+  sam_grounding_ratio: 0.02      # SAM veto only if its mask covers this much of the crop
   negative_sampling_enabled: false
   samples_per_crop: 0            # optional in-crop background negatives
   models:
@@ -113,16 +131,31 @@ audit:
       # timeout_seconds: 120.0                 # hard wall-clock deadline per attempt
       # max_retries: 2                         # extra attempts on transport/5xx failures
     vlm:
-      base_url: "http://127.0.0.1:8080/v1"   # oMLX OpenAI-compatible endpoint
+      base_url: "http://127.0.0.1:8080/v1"   # retired oMLX endpoint (kept for reference)
       model: ""
       temperature: 0.0
       timeout_seconds: 180     # hard wall-clock deadline per attempt (slow/stalled servers cannot hang a run)
       max_retries: 2
       json_mode: true
+    opencode_vlm:
+      model: "asxzy/mimo-v2.6-flash-free"  # fast vision-capable blind-reader subagent
+      agent: "general"
+      timeout_seconds: 180     # hard deadline for the whole subagent run
+      cwd: ""                  # repo root for the subagent; empty = current directory
     decider:
       enabled: false            # on-device decider-2b-vision source; OFF by default
       model: "Mapika/decider-2b-vision"
       max_side: 1024            # downscale the input image's longest side (VLM parity)
+    systemone:
+      enabled: false            # oMLX typed-decision reader; OFF by default
+      base_url: "http://127.0.0.1:4001"
+      model: "clef-oQ4e"        # only the clef decision models answer /v1/systemone
+      api_key: "${VLM_API_KEY}"
+      timeout_seconds: 180.0
+      max_retries: 2
+      fallback: "band"          # never | band | always (YAML off/on also accepted)
+      band_low: 0.25            # "band": consult the VLM when a typed answer
+      band_high: 0.75           # probability lands inside this range
   geometry:
     min_mask_area: 0             # all gates opt-in (record-only by default)
     min_bbox_iou: 0.0
@@ -130,6 +163,17 @@ audit:
     mask_bbox_ratio_max: 9999.0
     min_mask_frigate_containment: 0.0
 ```
+
+`audit.reader: opencode_vlm` is the default in this deployment: the oMLX VLM
+server is gone, so the blind reader is an opencode subagent. Each question is
+sent through `opencode --standalone run --auto --format json` with a vision-
+capable model and the same crop-and-green-box image (downscaled to 1024px and
+attached with `--file`) that the oMLX reader received; the strict JSON reply
+is parsed with the same schema. Missing
+fields, wrong types and malformed JSON are DROPs; a timed-out or failed
+subagent is a transport failure (PENDING / retry). Model, agent, deadline and
+working directory are configured under `audit.models.opencode_vlm`. The
+subagent is read-only — it only answers the question and never edits files.
 
 `audit.models.decider.enabled: true` swaps the reader: the local
 `Mapika/decider-2b-vision` decision model (image + lettered options, one
@@ -139,6 +183,29 @@ same two stages — stage 1: "does the marked rectangle contain a `<label>`?",
 the same strict verdict shapes, so the decision rule, caches and stats are
 unchanged; only the reader differs. Disabled by default; nothing is
 imported, downloaded or run while disabled.
+
+`audit.models.systemone.enabled: true` selects the oMLX **typed-decision**
+endpoint (`POST /v1/systemone`) instead. It answers the same two stages as
+`noul` (yes/no) questions — "does the marked rectangle contain a `<label>`?"
+plus "does it tightly cover it?", then "is any object present?" — but every
+answer is a probability per option rather than generated text, so no JSON
+parsing, no prose wrapping and no truncation can misread it; the probabilities
+are kept in the verdict's `raw` payload for the audit ledger. The reader also
+exposes `identify()`, a `choice` question that names the main object, which is
+how a rejected crop is described as "a bird" rather than just "not a person".
+Only the clef family serves this endpoint (a chat VLM there answers 400).
+
+Accuracy on this deployment's own ground truth (106 labelled crops: 40 real,
+40 SAM-rejected, 11 cloud-as-car, 15 weak): 100% real-object recall against
+the oMLX VLM's 92%, and 78% against 65% rejection of the rejected crops, at
+roughly half the latency (~2.5s against 5-8s per sample). `fallback: band`
+therefore keeps the VLM as a *second opinion* rather than the routine reader:
+it is consulted only when a SystemOne probability lands inside
+`band_low`..`band_high` (an undecided typed answer), and then its verdict wins
+with both readings recorded. `never` drops the VLM entirely, `always` consults
+it on every sample. Both readers share one cache identity, so a wrapped
+verdict records which readers answered and under which mode — a SystemOne
+verdict can never be replayed for the VLM or vice versa.
 
 ## Pipeline (one object at a time)
 
@@ -158,15 +225,19 @@ imported, downloaded or run while disabled.
      AND `label_agrees` + `box_covers_object`) plus geometry gates ⇒ KEEP
    * otherwise stage 2 (cached): the label-free presence question
      `object_present`;
-     * no object (and SAM did not agree) ⇒ DROP
-       `verified_false_positive` — a confirmed false positive, exported as
-       a hard negative when enabled
-     * no object but SAM had agreed (contradictory) ⇒ DROP
-       `verification_failed` — never a hard negative
+      * no object, SAM grounded nothing ⇒ DROP
+        `verified_false_positive` — a confirmed false positive, exported as
+        a hard negative when enabled. SAM is prompted with the expected
+        class, so it segments something on any crop; only a mask covering
+        `sam_grounding_ratio` of the crop counts as grounding, and a sliver
+        is no evidence that an object is there.
+      * no object but SAM grounded a real region ⇒ DROP
+        `verification_failed` with `ambiguous_presence` — an unresolved
+        contradiction, never exported as a negative.
      * an object is present ⇒ DROP `verification_failed` (unresolved
        disagreement)
 7. write provenance; export positives (images/labels/masks) and, when
-   enabled, hard negatives (crops where both auditors found no object)
+   enabled, hard negatives (crops the reader found empty)
 
 Accepted samples land in `<training>/positive/{images,labels,masks}/`,
 `provenance.jsonl` and `classes.txt` (class id = line index). Hard negatives
@@ -176,12 +247,21 @@ and optional random backgrounds land in `<training>/hard_negative/`.
 
 A hard negative is a **DROP decision with reason**
 `verified_false_positive` **whose `failing_conditions` includes
-`object_present`**: stage 2 found no object in the Frigate box, and SAM
-never agreed either — an independent pair of readings confirms nothing is
-present in the crop, i.e. a *confirmed false positive* from the base
-detector. Contradictory (SAM agreed, stage 2 says no object) and unresolved
-(stage 2 finds an object) disagreements are DROP `verification_failed` and
-never exported as negatives.
+`object_present`**: stage 2's label-free question found no object in the
+Frigate box — a *confirmed false positive* from the base detector, since
+the reader is never shown a label to anchor its answer on. SAM blocks
+the export only when its mask *grounds* a real region of the crop:
+prompted with the expected class, SAM segments exactly what it was asked
+for even on plain background, so only a mask covering
+`sam_grounding_ratio` (default 2% of the crop) counts as evidence that
+something is there. That cut cleanly on this store — masks above 2% were
+the crops a detector fires on at high confidence, below it none were. An
+agreement that grounds nothing still exports, recording
+`ambiguous_presence` beside `object_present` so the contradiction stays
+visible in the dashboard; a grounded disagreement is DROP
+`verification_failed` with only `ambiguous_presence` and never exported.
+Unresolved disagreements (stage 2 finds an object) are also DROP
+`verification_failed`.
 
 With `audit.hard_negatives_enabled: true` those crops are exported to
 `<training>/hard_negative/` with empty label files. The dataset builder then
@@ -202,6 +282,26 @@ Optional in-crop `random_background` negatives (`negative_sampling_enabled` +
 `samples_per_crop`) remain an audit-export-only feature: their synthetic ids
 (`{sid}-bgN`) do not map to database samples, so the builder does not pick
 them up.
+
+### Operator-marked `frigate_fp` negatives
+
+The other negative source is a database row with `source="frigate_fp"` and
+`status="collected"`: an event the operator (or a review pass) has declared a
+false positive. The builder separates it out of the positive pass exactly like
+a mined background tile and writes it as a train-only empty-label image.
+Unlike an audit DROP, this route deliberately allows a crop that *does* contain
+something — a chair, a pile of building material, a stone — to be taught as
+"no object of my classes here". That is the point: measured on this store, a
+detector whose positives for those scenes were merely removed still fired the
+wrong class above the production threshold on 68% of them, while the crops
+converted to `frigate_fp` are what actually suppresses the response. The
+golden-recall floor in the gate is the guard: over-suppression shows up as
+recall loss and fails the deployment, which is why the conversion set is
+recorded (camera, label, reader verdict) and can be reverted per row.
+
+Audit DROP `verification_failed` with an object present stays
+`status="excluded"` instead — no negative at all — when the intent is only to
+keep a poisoned crop out of the positives.
 
 ## Determinism, caches and resume
 

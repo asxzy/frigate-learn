@@ -24,6 +24,13 @@ from frigate_learn.evaluation.metrics import DetectionMetrics
 from frigate_learn.models import Deployment
 
 
+FAKE_HEF = (
+    b"FAKE-HEF\n"
+    b"HAILO_NET_FLOW_YOLOV8_NMS\n"
+    b"yolov8_nms_postprocess\n"
+)
+
+
 def _write_script(path: Path, body: str) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(body, encoding="utf-8")
@@ -36,6 +43,7 @@ def _fake_hailo(bin_dir: Path, log_path: Path) -> Path:
         bin_dir / "hailo",
         "#!/usr/bin/env python3\n"
         "import os, pathlib, sys\n"
+        "FAKE_HEF = b'FAKE-HEF\\nHAILO_NET_FLOW_YOLOV8_NMS\\nyolov8_nms_postprocess\\n'\n"
         f"log = pathlib.Path({str(log_path)!r})\n"
         "with log.open('a') as fh:\n"
         "    fh.write(' '.join(sys.argv[1:]) + '\\n')\n"
@@ -49,7 +57,7 @@ def _fake_hailo(bin_dir: Path, log_path: Path) -> Path:
         "elif stage == 'compiler':\n"
         "    outdir = sys.argv[sys.argv.index('--output-dir') + 1]\n"
         "    net = sys.argv[2].rsplit('_optimized', 1)[0]\n"
-        "    pathlib.Path(outdir, net + '.hef').write_bytes(b'hef')\n"
+        "    pathlib.Path(outdir, net + '.hef').write_bytes(FAKE_HEF)\n"
         "else:\n"
         "    sys.exit(1)\n",
     )
@@ -60,6 +68,7 @@ def _fake_docker(bin_dir: Path, log_path: Path) -> Path:
         bin_dir / "docker",
         "#!/usr/bin/env python3\n"
         "import os, pathlib, sys\n"
+        "FAKE_HEF = b'FAKE-HEF\\nHAILO_NET_FLOW_YOLOV8_NMS\\nyolov8_nms_postprocess\\n'\n"
         "args = sys.argv[1:]\n"
         "idx = args.index('-v')\n"
         "host_dir = args[idx + 1].rsplit(':', 1)[0]\n"
@@ -79,7 +88,7 @@ def _fake_docker(bin_dir: Path, log_path: Path) -> Path:
         "elif stage == 'compiler':\n"
         "    outdir = argv[argv.index('--output-dir') + 1]\n"
         "    net = argv[2].rsplit('_optimized', 1)[0]\n"
-        "    pathlib.Path(outdir, net + '.hef').write_bytes(b'hef')\n"
+        "    pathlib.Path(outdir, net + '.hef').write_bytes(FAKE_HEF)\n"
         "else:\n"
         "    sys.exit(1)\n",
     )
@@ -274,9 +283,9 @@ def test_compile_hailo_runs_parser_optimize_compiler_natively(tmp_path, monkeypa
     monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
 
     out_dir = tmp_path / "out"
-    hef = compile_hailo(onnx, out_dir, dry_run=False)
+    hef = compile_hailo(onnx, out_dir, dry_run=False, imgsz=320)
     assert hef == out_dir / "best.hef"
-    assert hef.read_bytes() == b"hef"
+    assert hef.read_bytes() == FAKE_HEF
 
     lines = log_path.read_text(encoding="utf-8").splitlines()
     assert len(lines) == 3
@@ -329,10 +338,10 @@ def test_compile_hailo_dispatches_to_docker_on_macos(tmp_path, monkeypatch):
 
     out_dir = tmp_path / "out"
     hef = compile_hailo(
-        onnx, out_dir, dry_run=False,
+        onnx, out_dir, dry_run=False, imgsz=320,
         docker_image="frigate-learn-hailo-dfc:3.34.0",
     )
-    assert hef.read_bytes() == b"hef"
+    assert hef.read_bytes() == FAKE_HEF
 
     lines = log_path.read_text(encoding="utf-8").splitlines()
     assert len(lines) == 3
@@ -363,7 +372,100 @@ def test_compile_hailo_reports_stage_failure(tmp_path, monkeypatch):
     monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
 
     with pytest.raises(HailoCompileError, match="boom"):
-        compile_hailo(onnx, tmp_path / "out", dry_run=False)
+        compile_hailo(onnx, tmp_path / "out", dry_run=False, imgsz=320)
+
+def test_compile_hailo_injects_nms_model_script_at_optimize(tmp_path, monkeypatch):
+    """The NMS must reach `hailo optimize`.
+
+    `-y` only auto-answers the parser's prompts, so relying on it left the v005
+    HEF with raw head tensors: two UINT8 outputs, no postprocess, and a Frigate
+    that logged nothing while detecting nothing.
+    """
+    onnx = tmp_path / "best.onnx"
+    onnx.write_bytes(b"# fake onnx")
+    bin_dir = tmp_path / "bin"
+    log_path = tmp_path / "hailo.log"
+    _fake_hailo(bin_dir, log_path)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+
+    out_dir = tmp_path / "out"
+    compile_hailo(onnx, out_dir, dry_run=False, imgsz=320, num_classes=80)
+
+    lines = log_path.read_text(encoding="utf-8").splitlines()
+    assert lines[1].startswith("optimize ")
+    assert "--model-script nms.alls" in lines[1]
+    assert (out_dir / "nms.alls").read_text(encoding="utf-8") == (
+        'nms_postprocess("nms_config.json", meta_arch=yolov8)\n'
+    )
+    config = json.loads((out_dir / "nms_config.json").read_text(encoding="utf-8"))
+    assert config["image_dims"] == [320, 320]
+    assert config["classes"] == 80
+    assert config["regression_length"] == 16
+    assert [d["stride"] for d in config["bbox_decoders"]] == [8, 16, 32]
+
+
+def test_compile_hailo_rejects_hef_without_embedded_nms(tmp_path, monkeypatch):
+    """A raw-tensor HEF must never leave the build.
+
+    Frigate's plugin iterates the outputs, gets a dict of two streams, and
+    returns zeros for every frame without logging — so the acceptance check has
+    to fail loudly here instead.
+    """
+    onnx = tmp_path / "best.onnx"
+    onnx.write_bytes(b"# fake onnx")
+    bin_dir = tmp_path / "bin"
+    _write_script(
+        bin_dir / "hailo",
+        "#!/usr/bin/env python3\n"
+        "import pathlib, sys\n"
+        "stage = sys.argv[1]\n"
+        "if stage == 'parser':\n"
+        "    pathlib.Path(sys.argv[sys.argv.index('--net-name') + 1] + '.har').write_bytes(b'har')\n"
+        "elif stage == 'optimize':\n"
+        "    pathlib.Path(sys.argv[sys.argv.index('--output-har-path') + 1]).write_bytes(b'har')\n"
+        "elif stage == 'compiler':\n"
+        "    pathlib.Path(sys.argv[sys.argv.index('--output-dir') + 1], 'best.hef').write_bytes(b'raw head tensors')\n",
+    )
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+
+    with pytest.raises(HailoCompileError, match="embedded NMS"):
+        compile_hailo(onnx, tmp_path / "out", dry_run=False, imgsz=320)
+
+
+def test_hef_embeds_nms_separates_nms_hef_from_raw_tensor_hef(tmp_path):
+    """The host-side acceptance check: the net-flow marker (or the output name
+    HailoRT exposes) is present only when the NMS was embedded at optimize.
+
+    The shapes below are the real ones: v005's broken HEF had two raw UINT8
+    outputs and no marker; the known-good one has both.
+    """
+    from frigate_learn.deploy.hailo import hef_embeds_nms
+
+    with_nms = tmp_path / "nms.hef"
+    with_nms.write_bytes(b"HAILO_NET_FLOW_YOLOV8_NMS\nmodel_22_yolov8_nms_postprocess\n")
+    raw = tmp_path / "raw.hef"
+    raw.write_bytes(b"yolov8s-v005/activation1 (1,2100,80) yolov8s-v005/depth_to_space1 (16,2100,4)")
+    assert hef_embeds_nms(with_nms)
+    assert not hef_embeds_nms(raw)
+
+
+def test_num_classes_is_read_from_the_onnx_head(tmp_path):
+    onnx = pytest.importorskip("onnx")
+    from onnx import TensorProto, helper
+
+    from frigate_learn.deploy.hailo import _num_classes_from_onnx
+
+    output = helper.make_tensor_value_info("output0", TensorProto.FLOAT, [1, 84, 2100])
+    graph = helper.make_graph([], "yolo", [], [output])
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 12)])
+    path = tmp_path / "model.onnx"
+    onnx.save(model, str(path))
+    assert _num_classes_from_onnx(path) == 80
+    assert _num_classes_from_onnx(tmp_path / "absent.onnx") is None
+    placeholder = tmp_path / "placeholder.onnx"
+    placeholder.write_text("# placeholder\n", encoding="utf-8")
+    assert _num_classes_from_onnx(placeholder) is None
+
 
 def test_detector_config_omits_confidence_without_advice():
     from frigate_learn.deploy.hailo import render_frigate_detector_config
@@ -450,6 +552,51 @@ def test_calibrated_min_confidence_without_file(config):
     from frigate_learn.deploy.hailo import calibrated_min_confidence
 
     assert calibrated_min_confidence(config, "yolov8s") == {}
+
+
+def test_confidence_override_replaces_calibration_per_class(config):
+    """An explicit `hailo.class_min_confidence` floor wins over the calibrated
+    one for that class and leaves every other class on its measurement."""
+    from frigate_learn.deploy.hailo import calibrated_min_confidence
+    from frigate_learn.evaluation.background import (
+        BackgroundMetrics,
+        ThresholdAdvice,
+        results_to_json,
+    )
+
+    metrics = BackgroundMetrics(
+        name="yolov8s", version="background", images=10, conf_floor=0.05,
+        total_detections=3, per_class={"cat": 3},
+        thresholds={"cat": ThresholdAdvice("cat", 0.4, 3, 0.99, 0.98, 0.01, True)},
+    )
+    out = config.resolve(config.data.root, "background-results.json")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    results_to_json([metrics], out)
+
+    config.hailo.class_min_confidence = {"person": 0.65}
+    assert calibrated_min_confidence(config, "yolov8s") == {"cat": 0.4, "person": 0.65}
+
+    config.hailo.class_min_confidence = None
+    assert calibrated_min_confidence(config, "yolov8s") == {"cat": 0.4}
+
+
+def test_confidence_override_is_written_to_the_manifest(config, db, tmp_path):
+    weights = tmp_path / "best.pt"
+    weights.write_text("# fake weights", encoding="utf-8")
+    config.hailo.class_min_confidence = {"person": 0.65}
+
+    outcome = deploy(
+        config, db,
+        model_name="yolov8s-v020",
+        weights=weights,
+        version="v020",
+        dry_run=True,
+        out_dir=tmp_path / "models" / "yolov8s-v020",
+    )
+    manifest = json.loads(outcome.manifest_path.read_text(encoding="utf-8"))
+    assert manifest["class_min_confidence"] == {"person": 0.65}
+    snippet = (outcome.manifest_path.parent / "frigate-detector.yml").read_text(encoding="utf-8")
+    assert "#       min_score: 0.65" in snippet
 
 
 def test_export_onnx_uses_the_model_name_for_the_artifact(tmp_path, monkeypatch):

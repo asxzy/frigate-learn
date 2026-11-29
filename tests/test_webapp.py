@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import time
+
 import pytest
 
 pytest.importorskip("fastapi")
@@ -1092,6 +1094,22 @@ def _api_client(tmp_path, monkeypatch=None):
     return TestClient(app, raise_server_exceptions=False), cfg
 
 
+def _await_job(c, job_id, timeout=30.0) -> dict:
+    """Poll until a background job leaves `running`, then return its detail.
+
+    JobManager.start inserts the row as `running` and a daemon thread updates it,
+    so asserting a terminal status straight after the POST races that thread.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        detail = c.get(f"/api/jobs/{job_id}").json()
+        if detail["status"] != "running":
+            return detail
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"job {job_id} still running after {timeout}s")
+        time.sleep(0.01)
+
+
 def test_api_overview(tmp_path):
     c, _ = _api_client(tmp_path)
     r = c.get("/api/overview")
@@ -1253,7 +1271,7 @@ def test_api_jobs_run_success(tmp_path, monkeypatch):
     job_id = body["job_id"]
     r2 = c.get(f"/api/jobs/{job_id}")
     assert r2.status_code == 200
-    assert r2.json()["status"] == "finished"
+    assert _await_job(c, job_id)["status"] == "finished"
 
 
 def test_api_jobs_run_with_collection_options(tmp_path, monkeypatch):
@@ -1325,7 +1343,7 @@ def test_api_jobs_audit_run(tmp_path, monkeypatch):
     })
     assert r.status_code == 202
     job_id = r.json()["job_id"]
-    detail = c.get(f"/api/jobs/{job_id}").json()
+    detail = _await_job(c, job_id)
     assert detail["type"] == "audit"
     assert detail["status"] == "finished"
     assert detail["resume"] is True

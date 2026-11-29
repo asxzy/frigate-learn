@@ -40,6 +40,15 @@ operator marked as false positives (``source="frigate_fp"``). Neither carries
 an audit decision, so that branch is independent of ``audited_only``, and the
 two are capped together at ``dataset.background_ratio`` of the emitted
 positives.
+
+A third family is manufactured rather than mined: padded detector-domain
+canvases (``dataset.padding``), the square black-ringed inputs Frigate's
+detector really receives at inference. They carry their own cap,
+``dataset.padding_ratio``, because they must be able to saturate a family the
+content negatives are not allowed to crowd out, and only background tiles in
+the train pool become canvases — the probe pool is reserved for the
+degenerate benchmark so the gate measures generalisation, not recall of
+trained-on padding.
 """
 
 from __future__ import annotations
@@ -57,6 +66,12 @@ from ..db import Database
 from ..logutil import info
 from ..models import Sample
 from .manifest import append_record, iter_manifest
+from .padding import (
+    TRAIN_POOL,
+    degenerate_negatives,
+    padding_negatives,
+    padding_pool,
+)
 from .splits import VALID_SPLITS, assign_split
 from .yolo import YoloLine, bbox_to_yolo, write_yolo_label
 
@@ -81,12 +96,44 @@ class BuildSummary:
     images_written: int = 0
     hard_negatives: int = 0
     background_negatives: int = 0
+    padding_negatives: int = 0
     skipped_no_box: int = 0
     skipped_class: int = 0
     skipped_cap: int = 0
     skipped_dup: int = 0
     verified: int = 0
     split_counts: dict[str, int] = field(default_factory=dict)
+    image_domain: str | None = None
+
+
+def _require_one_domain(rows, allow_mixed: bool) -> str | None:
+    """A version must not mix coordinate spaces; legacy rows are held out.
+
+    Mixing them silently is how training and inference drifted apart in the first
+    place: a snapshot crop and a detector region are different images, so a
+    version containing both teaches the model to expect the wrong one. Rows
+    collected before the alignment have a NULL domain and cannot be placed, so
+    they are refused unless the caller explicitly opts in.
+    """
+    domains = {row.image_domain for row in rows}
+    known = {d for d in domains if d}
+    unknown = None in domains or "legacy_unknown" in known
+    if allow_mixed:
+        return sorted(known)[0] if len(known) == 1 and not unknown else None
+    if unknown:
+        raise ValueError(
+            "samples without a recorded image_domain (collected before the "
+            "detector-domain alignment) cannot be placed in a dataset; collect "
+            "fresh samples or pass allow_mixed_domain=True to override"
+        )
+    if len(known) > 1:
+        raise ValueError(
+            "refusing to build a dataset that mixes image domains "
+            f"{sorted(known)}: a snapshot crop and a detector region are "
+            "different inputs, so the model would be trained on both. "
+            "Rebuild from one domain or pass allow_mixed_domain=True."
+        )
+    return next(iter(known)) if known else None
 
 
 class DatasetBuilder:
@@ -105,11 +152,14 @@ class DatasetBuilder:
         hard_negatives: bool | None = None,
         background_negatives: bool | None = None,
         background_ratio: float | None = None,
+        padding_negatives: bool | None = None,
+        padding_ratio: float | None = None,
         max_per_class: int | None = None,
         max_images: int | None = None,
         seed: str | None = None,
         since: str | None = None,
         overwrite: bool = False,
+        allow_mixed_domain: bool = False,
     ) -> BuildSummary:
         if audited_only is None:
             audited_only = self.config.dataset.audited_only
@@ -119,8 +169,17 @@ class DatasetBuilder:
             background_negatives = self.config.dataset.background_negatives
         if background_ratio is None:
             background_ratio = self.config.dataset.background_ratio
-        effective_hn = bool(audited_only and hard_negatives)
+        if padding_negatives is None:
+            padding_negatives = self.config.dataset.padding_negatives
+        if padding_ratio is None:
+            padding_ratio = self.config.dataset.padding_ratio
+        # A verified false positive is authoritative negative evidence even on
+        # the Frigate-label path used to extend a full dataset: the reader
+        # confirmed the crop holds no object, so training it as background is
+        # valid regardless of how the positive label was sourced.
+        effective_hn = bool(hard_negatives)
         effective_bg = bool(background_negatives)
+        effective_pad = bool(padding_negatives)
         target = self.config.datasets_dir() / version
         if target.exists() and any(target.iterdir()) and not overwrite:
             raise FileExistsError(
@@ -158,6 +217,7 @@ class DatasetBuilder:
 
         rows = self._query_samples(cameras, labels, since, audited_only=audited_only)
         summary.total = len(rows)
+        summary.image_domain = _require_one_domain(rows, allow_mixed_domain)
 
         # deterministic order so per-class caps are stable across runs
         rows = sorted(rows, key=lambda s: (s.camera, s.timestamp, s.id))
@@ -167,6 +227,15 @@ class DatasetBuilder:
         background_rows = [s for s in rows if s.source in NEGATIVE_SOURCES]
         if not effective_bg:
             background_rows = []
+        # The padding canvases are manufactured from the mined tiles, and the
+        # degenerate probe family is built from those same tiles. Hash
+        # bucketing puts each tile in exactly one pool so a padded probe is
+        # never a canvas the candidate was trained on. The tile pool is picked
+        # from the raw rows, not from `background_rows`, so suppressing the
+        # content negatives does not also suppress the padded family.
+        padding_tiles = [
+            s for s in rows if s.source == "background" and padding_pool(s.id) == TRAIN_POOL
+        ]
         main_rows = [s for s in rows if s.source not in NEGATIVE_SOURCES]
 
         info("build started", version=version, samples=summary.total)
@@ -175,13 +244,13 @@ class DatasetBuilder:
         for index, sample in enumerate(main_rows, start=1):
             if max_images is not None and summary.images_written >= max_images:
                 break
-            if audited_only:
-                entry = _audit_decision(self._audit_dir(), sample)
-                if effective_hn and _is_hard_negative_entry(entry):
-                    if self._write_negative(target, sample, summary, "hard_negative"):
-                        continue
-                    summary.skipped_no_box += 1
+            entry = _audit_decision(self._audit_dir(), sample)
+            if effective_hn and _is_hard_negative_entry(entry):
+                if self._write_negative(target, sample, summary, "hard_negative"):
                     continue
+                summary.skipped_no_box += 1
+                continue
+            if audited_only:
                 anns = _audit_annotations(self._audit_dir(), sample, entry=entry)
                 if labels:
                     anns = [a for a in anns if a.label in labels]
@@ -262,6 +331,7 @@ class DatasetBuilder:
                     "source": sample.source,
                     "verified": bool(sample.verified),
                     "labels": [a.label for a in usable],
+                    "image_domain": sample.image_domain,
                     "created_at": datetime.now(timezone.utc).isoformat(),
                 },
             )
@@ -274,8 +344,14 @@ class DatasetBuilder:
                     written=summary.images_written,
                 )
 
-        self._emit_background_negatives(
-            target, background_rows, summary, background_ratio=background_ratio
+        positive_count = summary.images_written
+        if effective_bg:
+            self._emit_background_negatives(
+                target, background_rows, summary, background_ratio=background_ratio
+            )
+        self._emit_padding_negatives(
+            target, padding_tiles, summary, padding_ratio=padding_ratio,
+            positives=positive_count, enabled=effective_pad,
         )
 
         from ..evaluation.golden import write_dataset_yaml as _write_dataset_yaml
@@ -292,6 +368,7 @@ class DatasetBuilder:
             "version": version,
             "classes": list(self.config.classes),
             "label_space": label_space,
+            "image_domain": summary.image_domain,
             "cameras": cameras,
             "labels": labels,
             "verified_only": verified_only,
@@ -299,6 +376,8 @@ class DatasetBuilder:
             "hard_negatives": hard_negatives,
             "background_negatives": background_negatives,
             "background_ratio": background_ratio,
+            "padding_negatives": padding_negatives,
+            "padding_ratio": padding_ratio,
             "max_per_class": max_per_class,
             "max_images": max_images,
             "seed": split_seed,
@@ -308,12 +387,14 @@ class DatasetBuilder:
                 "images_written": summary.images_written,
                 "hard_negatives": summary.hard_negatives,
                 "background_negatives": summary.background_negatives,
+                "padding_negatives": summary.padding_negatives,
                 "skipped_no_box": summary.skipped_no_box,
                 "skipped_class": summary.skipped_class,
                 "skipped_cap": summary.skipped_cap,
                 "skipped_dup": summary.skipped_dup,
                 "split_counts": summary.split_counts,
                 "verified": summary.verified,
+                "image_domain": summary.image_domain,
             },
         }
         trainable = self.config.trainable_class_mask()
@@ -395,26 +476,128 @@ class DatasetBuilder:
         detector fed mostly empty crops becomes trigger-shappy in the other
         direction, and the point of these images is to say "this background is
         not a cat", not to say "there is never anything here".
+
+        Near-duplicates are dropped per camera, because a camera that fires on
+        its own background re-supplies the same tile over and over: without
+        this the ratio cap is spent on twenty copies of one scene and the
+        budget never reaches the scene it was mined for. Grouping is per
+        camera so a visually similar background on a different camera still
+        earns its own slot.
         """
         if not rows:
             return
         positives = summary.images_written
         cap = int(max(0.0, background_ratio) * positives) if positives else 0
+        threshold = self.config.collection.phash_threshold
+        emitted_hashes: dict[str, list[str]] = {}
         for sample in sorted(rows, key=lambda s: (s.camera, s.timestamp, s.id)):
             if cap <= 0:
                 summary.skipped_cap += 1
+                continue
+            phash = _sample_phash(sample)
+            camera_hashes = emitted_hashes.setdefault(sample.camera, [])
+            if phash is not None and any(
+                hamming_distance(phash, other) <= threshold for other in camera_hashes
+            ):
+                summary.skipped_dup += 1
                 continue
             if not self._write_negative(
                 target, sample, summary, BACKGROUND_NEGATIVE_SOURCES.get(sample.source, "background_negative")
             ):
                 summary.skipped_no_box += 1
                 continue
+            if phash is not None:
+                camera_hashes.append(phash)
             cap -= 1
         info(
             "background negatives emitted",
             version=summary.version,
             rows=len(rows),
             emitted=summary.background_negatives,
+            positives=positives,
+        )
+
+    def _emit_padding_negatives(
+        self,
+        target: Path,
+        rows: list,
+        summary: BuildSummary,
+        *,
+        padding_ratio: float,
+        positives: int | None = None,
+        enabled: bool = True,
+    ) -> None:
+        """Manufacture padded, object-free canvases as empty-label train images.
+
+        These are the inputs the detector really receives and the snapshot path
+        structurally cannot produce: a square canvas of black with the in-frame
+        part of an oversized region pasted at the top-left. A candidate that
+        never trains on them keeps calling that black "cat" — the deployed model
+        answered ``cat 0.754`` to a pure-black tensor. The solids and blanks go
+        out first because they are the exact inputs the gate scores and cost
+        nothing to generate; the padded tiles follow, capped separately from the
+        content negatives so this family can be saturated without starving the
+        other.
+
+        Only rows already bucketed into the train pool reach this method; the
+        probe pool is reserved for the degenerate benchmark, so a gate pass
+        measures generalisation to padded inputs the candidate never saw rather
+        than recall of canvases it trained on. The solids and blanks need no
+        tiles at all, so they are emitted even when the mined pool is empty.
+        ``positives`` is the count before either negative family is written, so
+        both caps are fractions of the same denominator.
+        """
+        if not enabled:
+            return
+        if positives is None:
+            positives = summary.images_written
+        cap = int(max(0.0, padding_ratio) * positives) if positives else 0
+        if cap <= 0:
+            return
+        out_dir = target / "images" / "train"
+        by_id = {r.id: r for r in rows}
+        solids = degenerate_negatives(self.config, out_dir)
+        if len(solids) > cap:
+            for variant in solids[cap:]:
+                variant.image_path.unlink(missing_ok=True)
+            solids = solids[:cap]
+        variants = list(solids)
+        variants.extend(
+            padding_negatives(
+                self.config,
+                [Path(r.image_path) for r in rows if r.image_path],
+                out_dir,
+                limit=max(0, cap - len(solids)),
+                sample_ids={str(r.image_path): r.id for r in rows if r.image_path},
+            )
+        )
+        for variant in variants:
+            source = by_id.get(variant.source_id or "")
+            label_path = target / "labels" / "train" / f"{variant.name}.txt"
+            write_yolo_label(label_path, [])
+            summary.padding_negatives += 1
+            summary.split_counts["train"] = summary.split_counts.get("train", 0) + 1
+            summary.images_written += 1
+            append_record(
+                target / "manifest.jsonl",
+                {
+                    "sample_id": variant.name,
+                    "image": variant.image_path.name,
+                    "camera": source.camera if source else "",
+                    "timestamp": float(source.timestamp) if source else 0.0,
+                    "split": "train",
+                    "source": variant.kind,
+                    "verified": False,
+                    "labels": [],
+                    "created_at": datetime.now(timezone.utc).isoformat(),
+                },
+            )
+        info(
+            "padding negatives emitted",
+            version=summary.version,
+            tiles=len(rows),
+            emitted=summary.padding_negatives,
+            cap=cap,
             positives=positives,
         )
 

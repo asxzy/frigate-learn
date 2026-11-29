@@ -201,6 +201,8 @@ class ManifestDatasetAdapter(DatasetAdapter):
         return list(self._ontology)
 
     def iter_objects(self) -> Iterator[FrigateObject]:
+        self._ids_seen.clear()
+        self.skip_reasons.clear()
         ontology = self.ontology()
         for index, raw in enumerate(self._objects):
             if not isinstance(raw, dict):
@@ -345,6 +347,7 @@ class FrigateDatabaseAdapter(DatasetAdapter):
         return list(self._ontology)
 
     def iter_objects(self) -> Iterator[FrigateObject]:
+        self.skip_reasons.clear()
         if self.assume_crop:
             yield from self._iter_sample_objects()
         elif self._annotations_table_exists():

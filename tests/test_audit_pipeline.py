@@ -214,6 +214,44 @@ def test_pipeline_reader_gets_label_only_no_candidate_list(tmp_path):
     assert vlm.seen_paths and all(p.endswith("vlm.png") for p in vlm.seen_paths)
 
 
+def test_pipeline_per_label_limit_caps_cat_first(tmp_path):
+    dataset = _make_dataset(tmp_path, n=2, label="cat")
+    other = _make_dataset(tmp_path / "other", n=2, label="person")
+    import shutil
+    for p in (other / "images").iterdir():
+        shutil.copy(p, dataset / "images" / f"person-{p.name}")
+    manifest = json.loads((dataset / "annotations" / "manifest.json").read_text())
+    for p in sorted((dataset / "images").glob("person-*.jpg")):
+        manifest["objects"].append({
+            "id": p.stem, "image": p.name, "class_name": "person",
+            "bbox": [0.1, 0.1, 0.9, 0.9], "normalized": True,
+        })
+    (dataset / "annotations" / "manifest.json").write_text(json.dumps(manifest))
+    sam = FakeSam()
+    vlm = FakeVlm()
+    pipeline = _pipeline(dataset, sam=sam, vlm=vlm)
+    stats = pipeline.run(options=PipelineOptions(per_label_limit={"cat": 1}))
+    assert stats.total == 3
+    assert [label for label, _ in sam.calls] == ["cat", "person", "person"]
+
+
+def test_pipeline_per_label_zero_excludes(tmp_path):
+    dataset = _make_dataset(tmp_path, n=3, label="cat")
+    sam = FakeSam()
+    pipeline = _pipeline(dataset, sam=sam, vlm=FakeVlm())
+    stats = pipeline.run(options=PipelineOptions(per_label_limit={"cat": 0}))
+    assert stats.total == 0
+    assert sam.calls == []
+
+
+def test_pipeline_parallel_matches_serial(tmp_path):
+    dataset = _make_dataset(tmp_path, n=4)
+    pipeline = _pipeline(dataset, sam=FakeSam(), vlm=FakeVlm())
+    stats = pipeline.run(options=PipelineOptions(vlm_concurrency=4))
+    assert stats.accepted == 4
+    assert stats.vlm_calls == 4
+
+
 def test_pipeline_resume_skips_finished(tmp_path):
     dataset = _make_dataset(tmp_path, n=2)
     sam = FakeSam()
