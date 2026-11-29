@@ -115,9 +115,30 @@ val images — zero deviation on every one.
 | `trunk-sup12` (frozen trunk) | 12 | 3 | **0** | **0.5141** (ep 2) |
 | *original `yolov8s`* | — | — | — | *0.4383* |
 
-`trunk-sup12` is the deliverable: it **beats the original teacher** (0.5141 vs
-0.4383) on the configured classes *and* loses nothing, in 12 epochs instead of 50.
-Per-class at its best epoch, from `events.jsonl`:
+`trunk-sup12` is the deliverable: 12/12 epochs, `best_epoch = 2`, and it **beats the
+original teacher** (0.5141 vs 0.4383) on the configured classes *and* loses nothing,
+in 12 epochs instead of 50. The full 12-epoch curve:
+
+| epoch | mAP50 | mAP50-95 |
+|---|---|---|
+| 0 | 0.6419 | 0.4803 |
+| 1 | 0.5691 | 0.4484 |
+| **2** | **0.6666** | **0.5141** |
+| 3 | 0.6240 | 0.4693 |
+| 4 | 0.4846 | 0.3749 |
+| 5 | 0.6204 | 0.4987 |
+| 6 | 0.6212 | 0.4884 |
+| 7 | 0.6252 | 0.4769 |
+| 8 | 0.5794 | 0.4624 |
+| 9 | 0.6430 | 0.4962 |
+| 10 | 0.6271 | 0.4899 |
+| 11 | 0.6303 | 0.4866 |
+
+The curve oscillates because `lr0 = 0.01` is high for 1,161 trainable values; every
+epoch from 5 onward lands between 0.4624 and 0.4987, i.e. still above the teacher.
+Retention held at **every** epoch, not only at the best one.
+
+Per-class at the best epoch, from `events.jsonl`:
 
 | class | mAP50 | mAP50-95 | precision | recall |
 |---|---|---|---|---|
