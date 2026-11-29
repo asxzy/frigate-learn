@@ -1028,3 +1028,47 @@ this fix, and the measured difference between the two runs (92.7% vs 88.9% of th
 teacher's frozen-class firing counts) is consistent with this drift rather than
 with mosaic. That is why the deliverable is re-run under the fix rather than
 declared from the pre-fix numbers.
+
+---
+
+## KI-033 — ultralytics ships a top-level `tests` package that shadows this repo's
+
+**The bug.** `ultralytics` installs `site-packages/tests/` — its own test suite,
+with an `__init__.py` carrying the AGPL header. That is a **top-level** package
+named `tests`, so any interpreter with ultralytics installed resolves
+`import tests` to it instead of to this repository's `tests/` directory. Because
+`tests/new_training_v2/conftest.py` does `from tests.new_training_v2.plugin
+import ...`, collection then dies with:
+
+```
+ModuleNotFoundError: No module named 'tests.new_training_v2'
+```
+
+and the entire suite fails to start — not one test failing, but zero tests
+running.
+
+**Why it is easy to misdiagnose.** It depends on the interpreter, not the code:
+
+| venv | ultralytics `tests` present | result |
+|---|---|---|
+| Python 3.11 (the worktree used for this work) | no | `1947 passed, 2 skipped` |
+| Python 3.13 (`/Users/asxzy/src/frigate-learn/.venv`) | **yes** | collection error, 1 error |
+
+`PYTHONPATH` does not rescue it — the prepend loses to the already-installed
+distribution package in some resolution orders, and the failure mode looks like
+a broken merge rather than a shadowed module.
+
+**Workaround.** Any of:
+
+* run the suite from a venv whose ultralytics install does not drop a `tests`
+  package (the 3.11 venv works);
+* add a `tests/__init__.py` to this repo so the local package is a real one
+  (verified: collection then proceeds, though the repo has never tracked that
+  file and the fixtures were written assuming a namespace package);
+* invoke pytest with `--import-mode=importlib` plus a rootdir-first
+  `sys.path`, which is what the conftest's absolute import needs.
+
+**Not fixed here** because the fix is a packaging decision (track
+`tests/__init__.py`, or switch the conftest to relative imports) and either
+choice changes how every test module is imported. Recorded so the next agent
+does not spend an hour blaming a clean merge.
