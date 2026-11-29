@@ -1952,3 +1952,47 @@ run_dir/tag:    (run names only)
 ```
 
 Nothing else differs, so the result isolates mosaic.
+
+**Addendum 2 — the "single-variable" comparison was still two variables.** The
+mosaic-off run finished (`yolov8s-trunk-nomosaic`, best `mAP50-95 0.5568` at
+epoch 4 vs the mosaic-on baseline's `0.5141` at epoch 2), and the resolved-config
+diff above really was only `augment.mosaic`. But that diff compares two configs,
+not two runs: chasing a frozen-class drift difference between them found KI-032,
+and KI-032 means **both** runs trained at `weight_decay = 5e-4` when their configs
+said `0.001`. The mosaic comparison is therefore valid as a comparison of two
+equally-wrong-weight-decay runs, and neither is the fixed pipeline's number.
+
+| run | mosaic | `weight_decay` used | row guard | best `mAP50-95` |
+|---|---|---|---|---|
+| `trunk-sup12` | 1.0 (bug) | 5e-4 (bug) | none | 0.5141 (ep 2) |
+| `trunk-nomosaic` | 0.0 (fixed) | 5e-4 (bug) | none | 0.5568 (ep 4) |
+| `trunk-fixed` | 0.0 (fixed) | **1e-3 (fixed)** | **yes** | running |
+
+**Mosaic off is better, and the margin is large enough to survive the caveats.**
+It won on every aggregate: best 0.5568 vs 0.5141, mean over 12 epochs 0.5025 vs
+0.4738, mean of the tail after the best epoch 0.5176 vs 0.4715. It also won at
+epoch 0 (0.4870 vs 0.4803), which is before any close_mosaic boundary could act,
+so this is not an artifact of the schedule. The plausible reason is the same one
+D-046 gives for the default: four crops pasted into one image is not the single
+cropped region the detector is deployed on, so mosaic spends capacity on a
+distribution the val set does not contain.
+
+**Retention held in both.** 0 of 28 classes lost at `conf >= 0.25` on 826 val
+images for both checkpoints. Frozen-class firing counts differ (92.7% of the
+teacher for mosaic-on, 88.9% for mosaic-off), which is what prompted the
+investigation that found KI-032 — the rows were drifting by up to 2.8e-3 from
+AdamW's decoupled weight decay while their gradients were identically zero.
+
+**`trunk-fixed` is the number to quote once it finishes.** It is the first run
+under mosaic-off, the configured weight decay, and an exact frozen-row guard. Its
+epoch 0 (`0.4359`) is below the unfixed runs' epoch 0 (`0.4870`).
+
+**Why, and what it does not mean.** Two things changed at once relative to
+`trunk-nomosaic`, so this is not an attributable comparison and is not presented
+as one: weight decay doubled (`5e-4` → `1e-3`), and 77 of 80 class rows are now
+held exactly fixed instead of shrinking slightly. Either could explain a lower
+first epoch. A doubled weight decay is the more likely single cause — it acts on
+every step, while the row drift was ~1% of each weight over the whole run — but
+that is reasoning, not measurement, and the two were not separated. Separating
+them would need a third run at the fixed guard with the old weight decay, which is
+not worth 70 minutes for a question the final number does not depend on.
