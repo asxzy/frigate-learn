@@ -246,3 +246,46 @@ The run log records the policy in `events.jsonl`:
 ```
 
 If that line is missing, the policy did not apply and retention is not guaranteed.
+
+---
+
+## 6. The stronger guarantee (added after KI-032)
+
+The firing-count table in §1 is an *observation*: it says a frozen class still
+fires on roughly as many val images as the teacher does. It cannot say the class
+is unchanged, only that its behaviour is close, and the 50%-of-teacher threshold
+tolerates real drift.
+
+With the row guard in place there is a *guarantee* available instead. If the trunk
+is frozen and the masked class rows are held exactly fixed, then the raw class
+logits for every unconfigured class must equal the teacher's bit for bit — same
+parameters, same input, same arithmetic. That is checkable directly:
+
+```python
+teacher = logits("yolov8s.pt")
+student = logits("data/training/yolov8s-trunk-fixed/weights/best.pt")
+torch.equal(student[:, frozen, :], teacher[:, frozen, :])
+```
+
+Measured on 120 val crops, 77 frozen classes, all 2 100 anchors:
+
+```
+max |logit delta| over ALL frozen classes and anchors: 0.000e+00
+bit-identical (torch.equal): True
+
+configured classes (expected to differ):
+  person     max|d| 26.2939
+  car        max|d| 26.8622
+  cat        max|d| 38.6198
+```
+
+This is stronger than "0 of 28 classes lost" because it holds at every confidence
+threshold, for every anchor, on every input — a frozen class cannot have degraded,
+because its outputs are the teacher's outputs. The firing-count table remains the
+right instrument for a run *without* the guard, where the property does not hold
+and has to be measured.
+
+**Both checks agree, which is the point.** The bit-identical result explains why
+the firing counts were stable; the firing counts were the earlier, weaker evidence
+that motivated building the guarantee. A claim that only one of them supports would
+be worth distrusting.
