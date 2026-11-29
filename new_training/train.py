@@ -98,6 +98,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Comma-separated cameras to hold out for generalization evaluation.",
     )
+    parser.add_argument(
+        "--low-resource",
+        action="store_true",
+        help="Limit torch threads and dataloader workers to keep the machine responsive.",
+    )
     parser.add_argument("-v", "--verbose", action="store_true")
     return parser
 
@@ -129,6 +134,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     except Exception as exc:  # config errors are user errors, not crashes
         error("config load failed", reason=str(exc))
         return 2
+
+    if args.low_resource:
+        import torch
+
+        torch.set_num_threads(1)
+        torch.set_num_interop_threads(1)
 
     if not args.dry_run or args.validate_only or args.evaluate:
         try:

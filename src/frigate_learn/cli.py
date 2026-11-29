@@ -1284,6 +1284,8 @@ def _import_new_training():
               help="Skip training; validate --weights and write a report.")
 @click.option("--weights", "weights", default=None,
               help="Weights for --validate-only (default: the run's best.pt).")
+@click.option("--low-resource", is_flag=True, default=False,
+              help="Limit torch threads and dataloader workers to keep the machine responsive.")
 @click.option("--allow-untested-ultralytics", "allow_untested", is_flag=True, default=False,
               help="Proceed on an in-range but untested ultralytics version.")
 @click.option("-v", "--verbose", "verbose", is_flag=True, default=False)
@@ -1305,6 +1307,7 @@ def train_v2(
     holdout_cameras: str | None,
     validate_only: bool,
     weights: str | None,
+    low_resource: bool,
     allow_untested: bool,
     verbose: bool,
 ) -> None:
@@ -1345,6 +1348,8 @@ def train_v2(
         argv.append("--evaluate")
     if validate_only:
         argv.append("--validate-only")
+    if low_resource:
+        argv.append("--low-resource")
     if allow_untested:
         argv.append("--allow-untested-ultralytics")
     if verbose:

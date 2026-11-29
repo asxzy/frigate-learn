@@ -42,6 +42,7 @@ def _seed(config, db, sample_id: str, camera: str, timestamp: float, labels: lis
                 image_path=str(image),
                 status="collected",
                 frigate_label=labels[0] if labels else "person",
+                image_domain="detector_region",
                 created_at=models.utcnow(),
             )
         )
@@ -168,6 +169,7 @@ def test_background_negatives_are_train_only_and_object_free(config, db):
                     status="collected",
                     frigate_label="person",
                     source="background",
+                    image_domain="detector_region",
                     created_at=models.utcnow(),
                 )
             )
