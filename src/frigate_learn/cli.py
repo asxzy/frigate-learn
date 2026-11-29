@@ -1027,11 +1027,13 @@ def gate(ctx: click.Context, results_path: str | None, baseline: str) -> None:
             background=background,
             degenerate=degenerate,
             expected_probe_set=probe_set,
+            class_floors=config.hailo.class_min_confidence,
         )
         record_deployment(
             config, database, r, res, version=r.version,
             background=background,
             degenerate=degenerate,
+            class_floors=config.hailo.class_min_confidence,
         )
         click.echo(f"[{'PASS' if res.passed else 'FAIL'}] {r.name}" + ("  (baseline)" if r.name == baseline else ""))
         for reason in res.reasons:

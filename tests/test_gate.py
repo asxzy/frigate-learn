@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from frigate_learn.config import DeploymentSettings
+from frigate_learn.evaluation.background import ThresholdAdvice
 from frigate_learn.evaluation.benchmark import CandidateResult
 from frigate_learn.evaluation.gate import (
     evaluate_gate,
@@ -134,7 +135,15 @@ def test_results_from_json_accepts_str_path(tmp_path):
     assert [r.name for r in loaded] == ["yolov8n"]
     assert loaded[0].map50 == 0.4
 
-def _background(name="yolov8n", images=100, total=7, per_class=None, thresholds=None):
+def _background(
+    name="yolov8n",
+    images=100,
+    total=7,
+    per_class=None,
+    thresholds=None,
+    conf_quantiles=None,
+    confidences=None,
+):
     from frigate_learn.evaluation.background import BackgroundMetrics, ThresholdAdvice
 
     per_class = per_class or {"cat": 5, "person": 2}
@@ -144,6 +153,7 @@ def _background(name="yolov8n", images=100, total=7, per_class=None, thresholds=
     return BackgroundMetrics(
         name=name, version="background", images=images, conf_floor=0.05,
         total_detections=total, per_class=per_class, thresholds=thresholds,
+        conf_quantiles=conf_quantiles or {}, confidences=confidences or {},
     )
 
 
@@ -197,6 +207,106 @@ def test_background_check_ignores_baseline_regression():
         background=_background(per_class={"cat": 3}, total=3),
     )
     assert gate.passed is False
+
+
+def test_background_counts_are_scored_at_the_deployed_floor_not_the_floor_of_the_benchmark():
+    """A background hit below a class's deployed floor never reaches the tracker.
+
+    ``conf_floor`` exists so low-confidence hallucinations stay *visible* in the
+    measurement; it is not the operating point. Gating the raw count compares a
+    candidate against a threshold it will never run at, so a class whose only
+    hits sit under its own deployed floor fails on detections Frigate discards.
+    """
+    candidate = _result("yolov8n")
+    background = _background(
+        per_class={"cat": 5, "person": 2},
+        total=7,
+        thresholds={
+            "cat": ThresholdAdvice("cat", 0.4, 5, 0.98, 0.97, 0.01, True),
+            "person": ThresholdAdvice("person", 0.65, 2, 0.94, 0.94, 0.0, True),
+        },
+        confidences={
+            "cat": [0.10, 0.12, 0.15, 0.20, 0.30],
+            "person": [0.08, 0.09],
+        },
+    )
+    gate = evaluate_gate(
+        candidate,
+        _limits(max_background_fp_per_image=0.02, background_fp_by_class={"cat": 0}),
+        None,
+        background=background,
+    )
+    assert gate.passed is True, gate.reasons
+    assert any("deployed floor" in r for r in gate.reasons)
+
+
+def test_background_hits_above_the_deployed_floor_still_fail():
+    """The operating-point correction must not become a blanket amnesty."""
+    candidate = _result("yolov8n")
+    background = _background(
+        per_class={"cat": 2},
+        total=2,
+        thresholds={"cat": ThresholdAdvice("cat", 0.4, 2, 0.98, 0.97, 0.01, True)},
+        confidences={"cat": [0.36, 0.42]},
+    )
+    gate = evaluate_gate(
+        candidate,
+        _limits(background_fp_by_class={"cat": 0}),
+        None,
+        background=background,
+    )
+    assert gate.passed is False
+    assert any("background 'cat' detections 1" in r for r in gate.reasons)
+
+
+def test_background_class_without_a_calibrated_floor_keeps_every_hit():
+    """No advice means no floor was cleared; the hits are real at any threshold."""
+    candidate = _result("yolov8n")
+    background = _background(
+        per_class={"cat": 2},
+        total=2,
+        thresholds={"cat": ThresholdAdvice("cat", 0.4, 2, 0.39, 0.37, 0.02, False)},
+        confidences={"cat": [0.10, 0.36]},
+    )
+    gate = evaluate_gate(
+        candidate,
+        _limits(background_fp_by_class={"cat": 0}),
+        None,
+        background=background,
+    )
+    assert gate.passed is False
+    assert any("background 'cat' detections 2" in r for r in gate.reasons)
+
+
+def test_background_floor_never_relaxes_the_fp_per_image_limit():
+    """Per-class floors silence their own class; the aggregate keeps counting.
+
+    A class with no calibrated floor (no golden images to price the recall cost
+    against) keeps firing at the operating point, so the fp/image limit must
+    still see it rather than being waived along with the class floor.
+    """
+    candidate = _result("yolov8n")
+    background = _background(
+        per_class={"cat": 5, "refrigerator": 40},
+        total=45,
+        images=100,
+        thresholds={
+            "cat": ThresholdAdvice("cat", 0.4, 5, 0.98, 0.97, 0.01, True),
+            "refrigerator": ThresholdAdvice("refrigerator", 0.4, 40, None, None, 0.0, True),
+        },
+        confidences={
+            "cat": [0.10, 0.12, 0.15, 0.20, 0.30],
+            "refrigerator": [0.45] * 40,
+        },
+    )
+    gate = evaluate_gate(
+        candidate,
+        _limits(max_background_fp_per_image=0.02),
+        None,
+        background=background,
+    )
+    assert gate.passed is False
+    assert any("background fp/image 0.4000" in r for r in gate.reasons)
 
 
 def test_metric_deltas_skipped_on_schema_mismatch():

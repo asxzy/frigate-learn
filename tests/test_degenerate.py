@@ -296,6 +296,122 @@ def test_gate_passes_a_clean_model_on_degenerate_input():
     assert any("degenerate inputs 0 detections" in r for r in gate.reasons)
 
 
+def test_gate_scores_degenerate_input_at_the_deployed_floor():
+    """A probe hit under its class's deployed floor never reaches the tracker.
+
+    The probe pass runs at ``conf_floor`` so any firing is visible. Gating that
+    raw count fails a candidate on a detection Frigate's ``min_confidence``
+    drops before tracking, which is not what the camera does.
+    """
+    from frigate_learn.evaluation.background import BackgroundMetrics, ThresholdAdvice
+
+    metrics = DegenerateMetrics(
+        name="yolov8s-v008",
+        version="golden-v001",
+        images=5,
+        conf_floor=0.05,
+        total_detections=2,
+        per_probe={"flat_dark": {"person": 1}, "pad:tile": {"toilet": 1}},
+        per_class={"person": 1, "toilet": 1},
+        max_conf={"person": 0.252, "toilet": 0.287},
+        probe_confidences={
+            "flat_dark": {"person": [0.252]},
+            "pad:tile": {"toilet": [0.10]},
+        },
+    )
+    background = BackgroundMetrics(
+        name="yolov8s-v008",
+        version="background",
+        images=198,
+        conf_floor=0.05,
+        total_detections=155,
+        per_class={"toilet": 13, "person": 142},
+        confidences={
+            "toilet": [0.06, 0.08, 0.09, 0.11, 0.13, 0.15, 0.22] * 2,
+            "person": [0.07] * 100 + [0.19] * 42,
+        },
+        thresholds={
+            "person": ThresholdAdvice("person", 0.65, 142, 0.94, 0.94, 0.0, True),
+            "toilet": ThresholdAdvice("toilet", 0.15, 13, None, None, 0.0, True),
+        },
+    )
+    gate = evaluate_gate(
+        _result("yolov8s-v008"),
+        _limits(max_degenerate_detections=0),
+        None,
+        background=background,
+        degenerate=metrics,
+    )
+    assert gate.passed is True, gate.reasons
+    assert any("below the deployed floor suppressed" in r for r in gate.reasons)
+
+
+def test_gate_fails_degenerate_hits_above_the_deployed_floor():
+    from frigate_learn.evaluation.background import BackgroundMetrics, ThresholdAdvice
+
+    metrics = DegenerateMetrics(
+        name="yolov8s-v008",
+        version="golden-v001",
+        images=5,
+        conf_floor=0.05,
+        total_detections=1,
+        per_probe={"black": {"cat": 1}},
+        per_class={"cat": 1},
+        max_conf={"cat": 0.754},
+        probe_confidences={"black": {"cat": [0.754]}},
+    )
+    background = BackgroundMetrics(
+        name="yolov8s-v008",
+        version="background",
+        images=198,
+        conf_floor=0.05,
+        total_detections=0,
+        thresholds={"cat": ThresholdAdvice("cat", 0.4, 0, 0.39, 0.37, 0.02, True)},
+    )
+    gate = evaluate_gate(
+        _result("yolov8s-v008"),
+        _limits(max_degenerate_detections=0),
+        None,
+        background=background,
+        degenerate=metrics,
+    )
+    assert gate.passed is False
+    assert any("degenerate inputs 1 detections" in r for r in gate.reasons)
+
+
+def test_gate_keeps_degenerate_hits_for_a_class_without_a_deployed_floor():
+    """No calibrated floor means nothing filters the class, so the hit stands."""
+    from frigate_learn.evaluation.background import BackgroundMetrics
+
+    metrics = DegenerateMetrics(
+        name="yolov8s-v008",
+        version="golden-v001",
+        images=5,
+        conf_floor=0.05,
+        total_detections=1,
+        per_probe={"pad:tile": {"toilet": 1}},
+        per_class={"toilet": 1},
+        max_conf={"toilet": 0.287},
+        probe_confidences={"pad:tile": {"toilet": [0.287]}},
+    )
+    background = BackgroundMetrics(
+        name="yolov8s-v008",
+        version="background",
+        images=198,
+        conf_floor=0.05,
+        total_detections=0,
+    )
+    gate = evaluate_gate(
+        _result("yolov8s-v008"),
+        _limits(max_degenerate_detections=0),
+        None,
+        background=background,
+        degenerate=metrics,
+    )
+    assert gate.passed is False
+    assert any("degenerate inputs 1 detections" in r for r in gate.reasons)
+
+
 def test_gate_reports_a_missing_degenerate_measurement_as_a_failure():
     gate = evaluate_gate(
         _result("yolov8n"), _limits(max_degenerate_detections=0), None, degenerate=None

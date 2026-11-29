@@ -478,6 +478,7 @@ def _step_gate(config: AppConfig, db: Database, ctx: dict) -> StepReport:
             background=background,
             degenerate=degenerate,
             expected_probe_set=probe_set,
+            class_floors=config.hailo.class_min_confidence,
         )
         record_deployment(
             config,
@@ -487,6 +488,7 @@ def _step_gate(config: AppConfig, db: Database, ctx: dict) -> StepReport:
             version=result.version,
             background=background,
             degenerate=degenerate,
+            class_floors=config.hailo.class_min_confidence,
         )
         verdicts.append(f"{result.name}={'PASS' if gate.passed else 'FAIL'}")
     ctx["gate"] = "; ".join(verdicts)

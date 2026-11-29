@@ -23,8 +23,11 @@ object and scores them. Two sources:
 * padding probes built from object-free background tiles, pasted into a real
   oversized region so the exact detector-domain input is exercised.
 
-The criterion is absolute -- zero detections for any class at the benchmark
-confidence floor -- because no object can exist in these inputs. A missing
+The criterion is absolute -- zero detections for any class that survives its
+deployed ``min_confidence`` -- because no object can exist in these inputs. The
+probe pass runs at the benchmark's ``conf_floor`` so that any firing is visible,
+but a detection below the class's shipped floor is dropped by Frigate before
+tracking and so is not a defect that reaches the camera (see KI-034). A missing
 measurement is reported as such, never silently passed.
 """
 
@@ -118,6 +121,10 @@ class DegenerateMetrics:
     # measured on the same id (see ``evaluation.gate``).
     probe_set_id: str = ""
     probe_sample_ids: tuple[str, ...] = ()
+    # Every detection's confidence per probe, by class. ``total_detections`` is
+    # measured at ``conf_floor`` so that any firing stays visible; this is what
+    # lets the gate re-score at the floor the model actually ships with.
+    probe_confidences: dict[str, dict[str, list[float]]] = field(default_factory=dict)
 
     @property
     def fp_per_image(self) -> float:
@@ -129,6 +136,36 @@ class DegenerateMetrics:
     def offending(self) -> dict[str, dict[str, int]]:
         """Probes that produced at least one detection, by label."""
         return {name: counts for name, counts in sorted(self.per_probe.items()) if counts}
+
+    def surviving_probes(self, floors: dict[str, float]) -> dict[str, dict[str, int]]:
+        """Per probe, the detections that survive ``floors`` (class -> count).
+
+        Probes carry per-detection confidences so the gate can ask what the model
+        does at the operating point instead of at the measurement floor. A class
+        absent from ``floors`` keeps all of its detections: there is no deployed
+        threshold to filter it with.
+        """
+        surviving: dict[str, dict[str, int]] = {}
+        for probe_name, counts in sorted(self.per_probe.items()):
+            kept: dict[str, int] = {}
+            confs_by_class = self.probe_confidences.get(probe_name, {})
+            for label, count in sorted(counts.items()):
+                floor = floors.get(label)
+                confs = confs_by_class.get(label)
+                if floor is None or not confs:
+                    kept[label] = count
+                    continue
+                above = sum(1 for conf in confs if conf >= floor)
+                if above:
+                    kept[label] = above
+            if kept:
+                surviving[probe_name] = kept
+        return surviving
+
+    def surviving_detections(self, floors: dict[str, float]) -> int:
+        return sum(
+            sum(counts.values()) for counts in self.surviving_probes(floors).values()
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -149,6 +186,10 @@ class DegenerateMetrics:
             "latency_ms": round(self.latency_ms, 3) if self.latency_ms else None,
             "probe_set_id": self.probe_set_id,
             "probe_sample_ids": sorted(self.probe_sample_ids),
+            "probe_confidences": {
+                probe: {label: [round(c, 4) for c in confs] for label, confs in sorted(by_class.items())}
+                for probe, by_class in sorted(self.probe_confidences.items())
+            },
         }
 
     @classmethod
@@ -165,6 +206,10 @@ class DegenerateMetrics:
             latency_ms=data.get("latency_ms"),
             probe_set_id=str(data.get("probe_set_id") or ""),
             probe_sample_ids=tuple(data.get("probe_sample_ids") or ()),
+            probe_confidences={
+                probe: {label: list(confs) for label, confs in (by_class or {}).items()}
+                for probe, by_class in (data.get("probe_confidences") or {}).items()
+            },
         )
 
 
@@ -324,6 +369,7 @@ def evaluate_degenerate(
     per_probe: dict[str, dict[str, int]] = {}
     per_class: dict[str, int] = {}
     max_conf: dict[str, float] = {}
+    probe_confidences: dict[str, dict[str, list[float]]] = {}
     latencies: list[float] = []
     total = 0
 
@@ -332,11 +378,13 @@ def evaluate_degenerate(
         predictions = list(backend.predict(probe.image_path, confidence=conf_floor))
         latencies.append((time.perf_counter() - start) * 1000.0)
         counts = per_probe.setdefault(probe.name, {})
+        confs_by_class = probe_confidences.setdefault(probe.name, {})
         for pred in predictions:
             label = str(pred.label)
             counts[label] = counts.get(label, 0) + 1
             per_class[label] = per_class.get(label, 0) + 1
             max_conf[label] = max(max_conf.get(label, 0.0), float(pred.confidence))
+            confs_by_class.setdefault(label, []).append(float(pred.confidence))
             total += 1
 
     return DegenerateMetrics(
@@ -351,6 +399,10 @@ def evaluate_degenerate(
         latency_ms=(sum(latencies) / len(latencies)) if latencies else None,
         probe_set_id=probe_set,
         probe_sample_ids=tuple(sorted(p.sample_id for p in probes if p.sample_id)),
+        probe_confidences={
+            probe: {label: sorted(confs) for label, confs in by_class.items()}
+            for probe, by_class in probe_confidences.items()
+        },
     )
 
 

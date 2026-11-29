@@ -11,6 +11,13 @@ A candidate passes only when it stays inside the deployment envelope:
 - degenerate-input detections <= ``max_degenerate_detections`` (absolute, default
   not enforced)
 
+Both absolute checks are scored at the **deployed operating point**, not at the
+confidence floor the benchmark measures at. The floor exists so low-confidence
+hallucinations stay visible; the model never runs there. A class is counted above
+its own shipped ``min_confidence`` (calibration plus ``hailo.class_min_confidence``,
+the same merge ``deploy`` performs), and a class with no deployable floor keeps
+every hit. See KI-034.
+
 With no baseline (first deploy), the metric deltas are skipped and the gate is
 latency/CPU-only — a fresh model must at least fit the latency budget.
 
@@ -77,8 +84,23 @@ class GateResult:
 def _check_background(
     background: "BackgroundMetrics | None",
     limits: DeploymentSettings,
+    *,
+    floors: dict[str, float] | None = None,
 ) -> list[tuple[bool, str]]:
-    """Absolute background-FP criteria, independent of any baseline."""
+    """Absolute background-FP criteria, independent of any baseline.
+
+    Scored at the *deployed operating point*, not at the benchmark's confidence
+    floor. The floor exists so low-confidence hallucinations stay visible in the
+    measurement; the model never runs there. Gating the raw count compares a
+    candidate against a threshold it will not be deployed with, which fails it on
+    detections Frigate's ``min_confidence`` drops before the tracker ever sees
+    them, and says nothing about what the camera will actually do.
+
+    Each class is therefore counted above its own deployed floor. A class with no
+    calibrated floor (no golden images to price the recall cost against, or a
+    budget the recommendation could not meet) keeps every hit: there is no
+    threshold to stand behind, so the detections are real.
+    """
     wanted_image = limits.max_background_fp_per_image
     wanted_class = limits.background_fp_by_class or {}
     if wanted_image is None and not wanted_class:
@@ -94,17 +116,33 @@ def _check_background(
             )
         ]
     out: list[tuple[bool, str]] = []
+    at_operating_point = background.fp_per_image_at(floors)
+    suppressed = background.suppressed_by_floor(floors)
     if wanted_image is not None:
-        ok = background.fp_per_image <= wanted_image
+        ok = at_operating_point <= wanted_image
+        measured = (
+            f"{at_operating_point:.4f} at the deployed floors"
+            if suppressed
+            else f"{at_operating_point:.4f}"
+        )
         out.append(
             (
                 ok,
-                f"background fp/image {background.fp_per_image:.4f} "
+                f"background fp/image {measured} "
                 f"({'<=' if ok else '>'} limit {wanted_image:.4f})",
             )
         )
+    if suppressed:
+        detail = ", ".join(f"{k}={v}" for k, v in sorted(suppressed.items()))
+        out.append(
+            (
+                True,
+                f"background hits below the deployed floor suppressed "
+                f"(conf floor {background.conf_floor:.2f}): {detail}",
+            )
+        )
     for label in sorted(wanted_class):
-        count = background.detections_for(label)
+        count = background.detections_above_floor(label, floors)
         limit = wanted_class[label]
         ok = count <= limit
         out.append(
@@ -117,11 +155,34 @@ def _check_background(
     return out
 
 
+def _deployed_floors(
+    background: "BackgroundMetrics | None",
+    overrides: dict[str, float] | None = None,
+) -> dict[str, float]:
+    """Per-class floors the model actually ships with.
+
+    The deploy step renders ``min_confidence`` from the calibration
+    (``background.recommended_min_confidence()``) with
+    ``hailo.class_min_confidence`` merged on top, so the gate has to apply the
+    same two sources. Reading only the calibration silently omits every class an
+    operator pinned by hand -- here ``person``, which the calibration dropped for
+    costing more golden recall than the budget while config still deploys it at
+    0.65. The gate would then judge ``person`` at the measurement floor.
+    """
+    floors: dict[str, float] = {}
+    if background is not None:
+        floors.update(background.recommended_min_confidence())
+    if overrides:
+        floors.update(overrides)
+    return floors
+
+
 def _check_degenerate(
     degenerate: "DegenerateMetrics | None",
     limits: DeploymentSettings,
     *,
     expected_probe_set: str = "",
+    floors: dict[str, float] | None = None,
 ) -> list[tuple[bool, str]]:
     """Absolute degenerate-input criteria, independent of any baseline.
 
@@ -129,6 +190,12 @@ def _check_degenerate(
     typically the model scoring Frigate's black out-of-frame padding as an
     object. The background set cannot detect this: it is mined through the
     snapshot path, which clips at the frame edge instead of padding.
+
+    ``floors`` are the per-class ``min_confidence`` the model is deployed with.
+    The probe pass runs at ``conf_floor`` so that any firing is visible; a
+    detection that cannot survive the class's deployed floor is dropped by
+    Frigate before the tracker, so counting it would fail the candidate on a
+    defect that does not reach the camera.
 
     The probe family is rebuilt from an append-only background set, so a stored
     result may have been measured on a *different* set of probes than the one in
@@ -160,17 +227,33 @@ def _check_degenerate(
             )
         )
         return out
-    total = degenerate.total_detections
+    applied = dict(floors or {})
+    surviving = degenerate.surviving_probes(applied)
+    total = sum(sum(counts.values()) for counts in surviving.values())
+    suppressed = degenerate.total_detections - total
+    measured_at = (
+        f"{total} detections at the deployed floors"
+        if suppressed
+        else f"{total} detections"
+    )
     ok = total <= limit
     out.append(
         (
             ok,
-            f"degenerate inputs {total} detections "
+            f"degenerate inputs {measured_at} "
             f"({'<=' if ok else '>'} limit {limit}) across {degenerate.images} probes",
         )
     )
+    if suppressed:
+        out.append(
+            (
+                True,
+                f"degenerate hits below the deployed floor suppressed "
+                f"(conf floor {degenerate.conf_floor:.2f}): {suppressed}",
+            )
+        )
     if not ok:
-        for name, counts in degenerate.offending().items():
+        for name, counts in surviving.items():
             detail = ", ".join(f"{label}={count}" for label, count in sorted(counts.items()))
             peak = max(
                 (degenerate.max_conf.get(label, 0.0) for label in counts), default=0.0
@@ -187,6 +270,7 @@ def evaluate_gate(
     background: "BackgroundMetrics | None" = None,
     degenerate: "DegenerateMetrics | None" = None,
     expected_probe_set: str = "",
+    class_floors: dict[str, float] | None = None,
 ) -> GateResult:
     reasons: list[str] = []
     ok = True
@@ -214,13 +298,18 @@ def evaluate_gate(
             )
             ok = False
 
-    for passed, reason in _check_background(background, limits):
+    for passed, reason in _check_background(
+        background, limits, floors=_deployed_floors(background, class_floors)
+    ):
         reasons.append(reason)
         if not passed:
             ok = False
 
     for passed, reason in _check_degenerate(
-        degenerate, limits, expected_probe_set=expected_probe_set
+        degenerate,
+        limits,
+        expected_probe_set=expected_probe_set,
+        floors=_deployed_floors(background, class_floors),
     ):
         reasons.append(reason)
         if not passed:
@@ -281,12 +370,14 @@ def record_deployment(
     deployed: bool = False,
     background: "BackgroundMetrics | None" = None,
     degenerate: "DegenerateMetrics | None" = None,
+    class_floors: dict[str, float] | None = None,
 ) -> str:
     """Persist one evaluation + verdict into the ``deployments`` ledger."""
     deployment_id = str(uuid.uuid4())
     metrics_payload = result.metrics.to_dict()
     if background is not None:
-        metrics_payload["background"] = background.to_dict()
+        floors = _deployed_floors(background, class_floors)
+        metrics_payload["background"] = background.to_dict(floors)
     if degenerate is not None:
         metrics_payload["degenerate"] = degenerate.to_dict()
     with db.session() as session:

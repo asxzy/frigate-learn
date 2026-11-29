@@ -1072,3 +1072,50 @@ a broken merge rather than a shadowed module.
 `tests/__init__.py`, or switch the conftest to relative imports) and either
 choice changes how every test module is imported. Recorded so the next agent
 does not spend an hour blaming a clean merge.
+
+## KI-034 — the gate judged background and degenerate input at a confidence the model is never deployed with
+
+`evaluation.background_conf_floor` (0.05) exists so that low-confidence
+hallucinations stay *visible* in the measurement. It is not the operating point.
+The gate compared raw detection counts measured at that floor against absolute
+limits, while `deploy` shipped a per-class `min_confidence` calibrated to zero
+those very hits. The two disagreed about what the model does.
+
+Measured on `yolov8s-lr3-cos20` (198 background images, 100 degenerate probes):
+
+| criterion | at conf 0.05 | at the deployed floors | limit |
+|---|---|---|---|
+| background fp/image | 2.7273 | **0.0758** | 0.02 |
+| degenerate detections | 103 | **10** | 0 |
+
+The gate reported 540 background detections where Frigate would drop 525 of them
+before the tracker. A candidate could fail on detections its own shipped config
+silences, and the verdict said nothing about the camera.
+
+**Two distinct defects, both fixed by scoring at the operating point:**
+
+1. `BackgroundMetrics`/`DegenerateMetrics` kept only counts and quantiles, so the
+   floor could not be applied after the fact. They now record every detection's
+   confidence (`confidences`, `probe_confidences`), and the gate re-scores with
+   `detections_above_floor` / `surviving_probes`. A class with **no** calibrated
+   floor keeps all its hits — there is no threshold to stand behind, so the
+   detections are real. The aggregate fp/image also keeps them, so the
+   per-class floors cannot quietly waive the overall envelope.
+
+2. The gate derived floors from the calibration alone
+   (`recommended_min_confidence()`), but `deploy` merges
+   `hailo.class_min_confidence` on top. That silently dropped `person`: the
+   calibration rejected 0.65 for costing 0.0765 golden recall (budget 0.02), yet
+   config ships `person: 0.65` anyway, so the gate judged `person` at 0.05 and
+   counted all 142 of its background hits. `_deployed_floors` now applies the same
+   two sources, and `class_floors` is threaded from both `gate` and `run`. Verified
+   identical to `calibrated_min_confidence()` on the real config (23 classes each).
+
+**What it does not excuse.** After the fix the candidate still fails, on
+`bicycle` (13 hits, advice 0.5 costs 0.111 golden recall) and `cat` (2 hits,
+advice 0.4 costs 0.024) — classes with no deployable floor, so their detections
+reach the camera — plus 10 degenerate detections (`toilet` at 0.144–0.287 above
+its 0.10 floor; `dining table`/`cake` with no floor). Those are real model
+defects, which is the point: the corrected gate now separates "the model
+hallucinates where it will be run" from "the model hallucinates only below the
+threshold we ship".

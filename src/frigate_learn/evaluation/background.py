@@ -196,6 +196,11 @@ class BackgroundMetrics:
     conf_quantiles: dict[str, list[float]] = field(default_factory=dict)
     thresholds: dict[str, ThresholdAdvice] = field(default_factory=dict)
     latency_ms: float | None = None
+    # Every background detection's confidence, by class. The counts above are
+    # measured at ``conf_floor`` so that low-confidence hallucinations stay
+    # visible; this is what lets a consumer re-score them at the threshold the
+    # model is actually deployed with (see ``detections_above_floor``).
+    confidences: dict[str, list[float]] = field(default_factory=dict)
 
     @property
     def fp_per_image(self) -> float:
@@ -203,6 +208,58 @@ class BackgroundMetrics:
 
     def detections_for(self, label: str) -> int:
         return int(self.per_class.get(label, 0))
+
+    def deployed_floor(self, label: str) -> float | None:
+        """The ``min_confidence`` this class ships with, or None if it has none.
+
+        Only a floor the calibration cleared counts: a recommendation that costs
+        more golden recall than the budget is not a threshold anyone deploys, so
+        it must not be used to excuse a detection.
+        """
+        advice = self.thresholds.get(label)
+        if advice is None or not advice.within_budget:
+            return None
+        return advice.recommended_min_confidence
+
+    def detections_above_floor(self, label: str, floors: dict[str, float] | None = None) -> int:
+        """Hits of ``label`` that survive the class's deployed floor.
+
+        ``floors`` overrides the calibrated advice (the deploy step merges
+        ``hailo.class_min_confidence`` on top of it, so the gate must too).
+        Falls back to the raw count when per-detection confidences were not
+        recorded (an older results file), because a stored count is the only
+        evidence there is and dropping it would turn "unmeasured" into "clean".
+        """
+        if floors is not None and label in floors:
+            floor: float | None = floors[label]
+        else:
+            floor = self.deployed_floor(label)
+        confs = self.confidences.get(label)
+        if floor is None or not confs:
+            return self.detections_for(label)
+        return sum(1 for conf in confs if conf >= floor)
+
+    def detections_at_operating_point(self, floors: dict[str, float] | None = None) -> int:
+        """Total background detections that survive their per-class floors."""
+        labels = set(self.per_class) | set(self.confidences)
+        return sum(self.detections_above_floor(label, floors) for label in labels)
+
+    def fp_per_image_at(self, floors: dict[str, float] | None = None) -> float:
+        if not self.images:
+            return 0.0
+        return self.detections_at_operating_point(floors) / self.images
+
+    @property
+    def fp_per_image_at_operating_point(self) -> float:
+        return self.fp_per_image_at()
+
+    def suppressed_by_floor(self, floors: dict[str, float] | None = None) -> dict[str, int]:
+        """Per class, how many hits the deployed floor removes."""
+        return {
+            label: self.detections_for(label) - self.detections_above_floor(label, floors)
+            for label in sorted(self.per_class)
+            if self.detections_for(label) - self.detections_above_floor(label, floors) > 0
+        }
 
     def recommended_min_confidence(self) -> dict[str, float]:
         """Per-class threshold for the classes that fire on background.
@@ -219,7 +276,8 @@ class BackgroundMetrics:
             and self.per_class.get(label, 0) > 0
         }
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, floors: dict[str, float] | None = None) -> dict[str, Any]:
+        at_point = self.fp_per_image_at(floors)
         return {
             "name": self.name,
             "version": self.version,
@@ -234,8 +292,12 @@ class BackgroundMetrics:
                 for cam, counts in sorted(self.per_camera.items())
             },
             "conf_quantiles": {k: [round(v, 4) for v in vals] for k, vals in sorted(self.conf_quantiles.items())},
+            "confidences": {k: [round(v, 4) for v in vals] for k, vals in sorted(self.confidences.items())},
             "thresholds": {k: v.to_dict() for k, v in sorted(self.thresholds.items())},
             "latency_ms": round(self.latency_ms, 3) if self.latency_ms else None,
+            "fp_per_image_at_operating_point": round(at_point, 6),
+            "detections_at_operating_point": self.detections_at_operating_point(floors),
+            "suppressed_by_floor": self.suppressed_by_floor(floors),
         }
 
     @classmethod
@@ -249,6 +311,7 @@ class BackgroundMetrics:
             per_class=dict(data.get("per_class") or {}),
             per_camera={k: dict(v) for k, v in (data.get("per_camera") or {}).items()},
             conf_quantiles={k: list(v) for k, v in (data.get("conf_quantiles") or {}).items()},
+            confidences={k: list(v) for k, v in (data.get("confidences") or {}).items()},
             thresholds={
                 k: ThresholdAdvice.from_dict(v)
                 for k, v in (data.get("thresholds") or {}).items()
@@ -442,6 +505,7 @@ def evaluate_background(
         conf_quantiles={label: _quantiles(confs) for label, confs in per_class_conf.items()},
         thresholds=thresholds,
         latency_ms=statistics.mean(latencies) if latencies else None,
+        confidences={label: sorted(confs) for label, confs in per_class_conf.items()},
     )
     info(
         "background benchmark finished",
