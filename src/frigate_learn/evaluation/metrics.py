@@ -19,12 +19,14 @@ class Prediction:
     label: str
     box: Box
     confidence: float
+    image_id: str | None = None
 
 
 @dataclass(frozen=True)
 class GroundTruth:
     label: str
     box: Box
+    image_id: str | None = None
 
 
 METRICS_SCHEMA = 2
@@ -168,6 +170,8 @@ def _match_class(
         for t_i, t in enumerate(truths):
             if t_i in matched_gt:
                 continue
+            if not _same_image(p, truths[t_i]):
+                continue
             score = iou(p.box, t.box)
             if score > best_iou:
                 best = t_i
@@ -178,9 +182,30 @@ def _match_class(
     return matches
 
 
-def _ap_from_curve(scores: Sequence[float], matches: Sequence[bool]) -> float:
-    """101-point (COCO-style) interpolated average precision."""
-    if not scores:
+def _same_image(a: Prediction, b: GroundTruth) -> bool:
+    """Whether two boxes are even comparable.
+
+    A prediction may only match ground truth from the same image. Without this
+    a background false positive in one image silently cancels a missed
+    detection in another whenever the two boxes overlap — and in crop-mode
+    data every object is centred in its crop, so overlap is the norm rather
+    than the exception. Boxes carrying no ``image_id`` are treated as one
+    image, which keeps every single-image caller working unchanged.
+    """
+    if a.image_id is None or b.image_id is None:
+        return True
+    return a.image_id == b.image_id
+
+
+def _ap_from_curve(scores: Sequence[float], matches: Sequence[bool], n_gt: int) -> float:
+    """101-point (COCO-style) interpolated average precision.
+
+    ``n_gt`` is the number of *ground-truth* boxes for the class and must be
+    supplied by the caller. Deriving it from ``matches`` (which has one entry
+    per *prediction*) made recall reach 1.0 as soon as every prediction was
+    matched, so a model that found half the objects scored AP 1.0. See KI-018.
+    """
+    if not scores or n_gt <= 0:
         return 0.0
 
     order = sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)
@@ -188,7 +213,6 @@ def _ap_from_curve(scores: Sequence[float], matches: Sequence[bool]) -> float:
     fp = 0
     recalls: list[float] = []
     precisions: list[float] = []
-    n_gt = matches.count(True)
     for idx in order:
         if matches[idx]:
             tp += 1
@@ -264,7 +288,7 @@ def evaluate(
         class_aps = []
         for threshold in thresholds:
             matches = _match_class(preds, truths, threshold, set())
-            class_aps.append(_ap_from_curve(confs, [m >= 0 for m in matches]))
+            class_aps.append(_ap_from_curve(confs, [m >= 0 for m in matches], len(truths)))
         aps.append(sum(class_aps) / len(class_aps))
 
         # IoU50 operating point: per-class confusion + AP50
@@ -287,7 +311,7 @@ def evaluate(
             count=len(truths),
             precision=p,
             recall=r,
-            ap50=_ap_from_curve(confs, [m >= 0 for m in matches]),
+            ap50=_ap_from_curve(confs, [m >= 0 for m in matches], len(truths)),
             f1=2 * p * r / (p + r) if (p + r) else 0.0,
             false_positives=fp,
             detected=len(preds),
