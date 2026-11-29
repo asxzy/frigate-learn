@@ -383,6 +383,69 @@ class TestResolveTrainingConfig:
         assert resolved.batch == 8
         assert resolved.run_dir == tmp_path / "data" / "training" / "yolov8n-v001"
 
+    def test_the_resolved_optimizer_reports_the_weight_decay_in_force(self, tmp_path):
+        """config_resolved.yaml must not document a value training ignores (KI-032).
+
+        The legacy key is `training.augment.weight_decay`; the optimizer reads
+        `new_training.optimizer.weight_decay`. Leaving the latter None while the
+        optimizer fell back to its own 5e-4 default meant the artifact and the run
+        disagreed, and nothing failed.
+        """
+        from frigate_learn.config import build_config
+
+        dataset = tmp_path / "data" / "datasets" / "v001"
+        dataset.mkdir(parents=True)
+        (dataset / "dataset.yaml").write_text(
+            "path: x\nnames: {0: person}\n", encoding="utf-8"
+        )
+        app = build_config(
+            {
+                "classes": ["person"],
+                "data": {"root": str(tmp_path / "data")},
+                "training": {
+                    "model": "yolov8n",
+                    "epochs": 12,
+                    "image_size": 256,
+                    "batch": 8,
+                    "augment": {"weight_decay": 0.001},
+                },
+            },
+            tmp_path,
+        )
+        resolved = config.resolve_training_config(app, model="yolov8n", dataset_version="v001")
+        assert resolved.augment["weight_decay"] == 0.001
+        assert resolved.new.optimizer.weight_decay == 0.001
+
+    def test_an_explicit_optimizer_weight_decay_wins_over_the_legacy_key(self, tmp_path):
+        from frigate_learn.config import build_config
+
+        dataset = tmp_path / "data" / "datasets" / "v001"
+        dataset.mkdir(parents=True)
+        (dataset / "dataset.yaml").write_text(
+            "path: x\nnames: {0: person}\n", encoding="utf-8"
+        )
+        app = build_config(
+            {
+                "classes": ["person"],
+                "data": {"root": str(tmp_path / "data")},
+                "training": {
+                    "model": "yolov8n",
+                    "epochs": 12,
+                    "image_size": 256,
+                    "batch": 8,
+                    "augment": {"weight_decay": 0.001},
+                },
+            },
+            tmp_path,
+        )
+        resolved = config.resolve_training_config(
+            app,
+            model="yolov8n",
+            dataset_version="v001",
+            new_training_raw={"optimizer": {"weight_decay": 0.02}},
+        )
+        assert resolved.new.optimizer.weight_decay == 0.02
+
     def test_cli_overrides_win(self, tmp_path):
         app = self._app(tmp_path)
         resolved = config.resolve_training_config(

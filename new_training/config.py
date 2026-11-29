@@ -500,6 +500,27 @@ def dropped_augment_keys(augment: Mapping[str, Any] | None) -> list[str]:
     )
 
 
+def _inherit_weight_decay(optimizer: OptimizerConfig, augment: Mapping[str, Any]) -> None:
+    """Make the resolved optimizer state the weight decay it will actually use.
+
+    ``training.augment.weight_decay`` is the legacy key the configs set, and it is
+    where ultralytics takes the value from. ``new_training.optimizer.weight_decay``
+    is the newer, more specific override. Leaving the latter ``None`` while the
+    optimizer used ``DEFAULT_WEIGHT_DECAY`` meant the resolved config documented
+    one number and training used another (KI-032).
+
+    Filling it here rather than at the optimizer keeps a single resolution point:
+    ``config_resolved.yaml`` then reports the value that is in force, which is the
+    property that would have made the bug visible. An explicit
+    ``new_training.optimizer.weight_decay`` still wins.
+    """
+    if optimizer.weight_decay is not None:
+        return
+    inherited = augment.get("weight_decay")
+    if inherited is not None:
+        optimizer.weight_decay = float(inherited)
+
+
 def resolve_training_config(
     app,
     *,
@@ -546,6 +567,8 @@ def resolve_training_config(
     settings = parse_new_training(new_training_raw)
     if seed is not None:
         settings.seed = seed
+    augment = filter_augment(training.augment)
+    _inherit_weight_decay(settings.optimizer, augment)
 
     evaluation = EvaluationSettings(
         confidence=float(
@@ -573,7 +596,7 @@ def resolve_training_config(
         model_classes=tuple(app.model_class_names()),
         lr0=training.lr0,
         lrf=training.lrf,
-        augment=filter_augment(training.augment),
+        augment=augment,
         new=settings,
         evaluation=evaluation,
         dry_run=dry_run,

@@ -1184,3 +1184,27 @@ default nobody will notice: for `v022s` it removes the one augmentation that mos
 alters the input distribution. It is recorded here, asserted in
 `test_a_config_silent_about_mosaic_gets_it_off`, and must be stated in any release
 note rather than discovered by a metric moving.
+
+## D-047 — The optimizer is configured from the resolved config, explicitly
+
+`training.augment.weight_decay` resolved, was written into
+`config_resolved.yaml`, and was never read by `build_optimizer`, which fell back
+to `DEFAULT_WEIGHT_DECAY = 5e-4`. Every run trained at half its documented weight
+decay. `build_optimizer` is now passed `self.config.augment.get("weight_decay")`
+explicitly.
+
+This is the third instance of one defect shape (KI-030, KI-031, KI-032): a value
+that survives parsing and resolution and then stops. The shape is not accidental
+— `filter_augment` deliberately carries keys that the *loader* consumes rather
+than ultralytics, so "it resolved" and "it was applied" are genuinely different
+questions in this pipeline.
+
+**Rule.** A config key is not implemented because it appears in
+`config_resolved.yaml`. It is implemented when a test fails if the consumer stops
+reading it. Every key in `training.augment` and `new_training.*` was audited
+against the source for this change; all are now consumed.
+
+**Weight decay is `training.augment.weight_decay`, not
+`new_training.optimizer.weight_decay`.** The latter exists and is `None` by
+default; `build_optimizer` prefers it when set, otherwise the augment value,
+otherwise `DEFAULT_WEIGHT_DECAY`. The legacy key is the one the configs set.

@@ -971,14 +971,39 @@ half the configured value — while every run's resolved config said `0.001`.
 **Found by** chasing why the frozen class rows drifted in two runs and not a
 third. The three runs disagreed:
 
-| run | `lr0` | configured `weight_decay` | frozen-row drift |
+| run | `lr0` | `weight_decay` used | frozen-row drift |
 |---|---|---|---|
-| `v2-kd` | 0.001 | 0.001 | **0.000e+00** |
-| `trunk-sup12` | 0.01 | 0.001 | 1.83e-3 |
-| `trunk-nomosaic` | 0.01 | 0.001 | 2.81e-3 |
+| `v2-kd` | 0.001 | 5e-4 (bug) | **0.000e+00** |
+| `trunk-sup12` | 0.01 | 5e-4 (bug) | 1.83e-3 |
+| `trunk-nomosaic` | 0.01 | 5e-4 (bug) | 2.81e-3 |
 
 The drift was not zero everywhere, which is what made the mask's apparent
 success in `v2-kd` look like proof it worked.
+
+**The mechanism is confirmed, quantitatively, for the runs that drift.** If the
+movement is decoupled decay, then `delta = -w * (1 - (1 - lr*wd)^N)` — a constant
+fraction of the weight, same sign structure as the weight itself. Measured on
+`trunk-sup12`'s `cv3.2.2.weight` over the 72 frozen rows:
+
+```
+corr(delta, weight)          = -0.999719
+delta / (-weight), |w|>1e-3  = 0.00870 median, std 0.00021  (n = 9631)
+```
+
+A single constant across 9 631 values with a -0.9997 correlation to the weight is
+not something a gradient leak produces. Inverting the formula gives 1 748 steps,
+and at 600 steps/epoch that is **2.91 epochs** — the checkpoint is `best.pt`, which
+`trunk-sup12` wrote at best epoch 2. The step count and the saved epoch agree.
+
+**`v2-kd`'s exact zero is not explained.** It is the only run with
+`l2_sp.enabled: true`, and it is also the only run whose checkpoint was written
+from code that was never committed (the run started 2026-11-28T03:48Z; the first
+commit of `new_training/` is 2026-11-28T18:28Z), so the file it trained with
+cannot be recovered. Both candidate explanations — an L2-SP anchor whose pull
+happened to cancel the decay, and a version of the loss that produced `grad=None`
+rather than a zero tensor — are plausible and neither is proven. It is recorded as
+unresolved rather than guessed, and it does not affect the conclusion: the guard
+makes the frozen rows exact regardless of which mechanism applies.
 
 **Why the rows drift at all.** AdamW applies *decoupled* weight decay to every
 parameter in the optimizer, whether or not its gradient is zero. The class mask
