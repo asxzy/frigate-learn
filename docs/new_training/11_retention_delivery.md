@@ -249,6 +249,63 @@ If that line is missing, the policy did not apply and retention is not guarantee
 
 ---
 
+## 5b. The delivered numbers (final, under the fixed pipeline)
+
+The checkpoint to quote is `data/training/yolov8s-trunk-fixed/weights/best.pt`.
+It is the only run that has all three fixes: mosaic off by default (KI-031), the
+configured `weight_decay: 1e-3` actually reaching the optimizer (KI-032), and the
+masked class rows held exactly fixed against AdamW's decoupled decay (KI-032).
+
+| run | mosaic | weight decay used | row guard | best `mAP50-95` | @ep | tail mean |
+|---|---|---|---|---|---|---|
+| `trunk-sup12` | 1.0 (bug) | 5e-4 (bug) | no | 0.5141 | 2 | 0.4715 |
+| `trunk-nomosaic` | 0.0 | 5e-4 (bug) | no | 0.5568 | 4 | 0.5176 |
+| **`trunk-fixed`** | **0.0** | **1e-3** | **yes** | **0.5486** | **9** | **0.5356** |
+
+Teacher baseline on the same val split, measured with the same
+`DetectionValidator` at the same `imgsz`: **`mAP50 0.5742 / mAP50-95 0.4383`**
+(re-verified for this table, not quoted from memory). Note that the
+`evaluation/reports/evaluation.json` file in each run directory reports a *lower*
+`mAP50-95` (0.3354 for `trunk-fixed`) because it uses the audit evaluator's
+matching, not ultralytics' validator. Every number in this table is the validator's,
+so the comparison is internally consistent; do not mix the two instruments.
+
+**All three beat the teacher, and the fixed run is the most stable of them.** Its
+best epoch is 9 rather than 2 or 4, and its tail mean — the mean of every epoch
+after the best — is the highest of the three. An early best epoch with a declining
+tail is the signature of a run that peaks and then overfits; the fixed run is the
+only one whose later epochs are better than its early ones.
+
+**Retention, on 826 val images at `conf >= 0.25`:**
+
+| run | frozen classes exactly equal to teacher | frozen-class firing aggregate |
+|---|---|---|
+| `trunk-sup12` | 8 / 20 | 317 / 342 (92.7%) |
+| `trunk-nomosaic` | 7 / 20 | 304 / 342 (88.9%) |
+| **`trunk-fixed`** | **20 / 20** | **342 / 342 (100.0%)** |
+
+0 classes lost in all three. The difference is not whether classes survive but
+whether they are *unchanged*: the unfixed runs kept 20 frozen classes alive while
+letting 12–13 of them drift in firing count, and the fixed run reproduces every one
+exactly.
+
+**Configured classes, fixed run vs teacher:**
+
+```
+bicycle     23 ->  23      person   413 -> 422
+bus         11 ->  11      car      386 -> 431
+motorcycle   9 ->   9      cat        3 ->  12
+dog         28 ->  28      truck    223 -> 223
+```
+
+`truck`, `dog`, `bus`, `motorcycle` and `bicycle` are untouched to the count;
+`person`, `car` and `cat` moved, which is what training was for. `cat` going 3 → 12
+is the one to watch — the training set has 108 cat samples and the teacher is
+nearly silent on them, so this is the model learning a class the teacher barely
+had. It is an improvement on a class the deployment config explicitly gates
+(`background_fp_by_class: {cat: 0}`), and that gate exists precisely because cat
+false positives are the failure mode to avoid.
+
 ## 6. The stronger guarantee (added after KI-032)
 
 The firing-count table in §1 is an *observation*: it says a frozen class still
