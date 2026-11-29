@@ -1934,3 +1934,21 @@ hyperparameter changed.
 **Open.** A like-for-like run of the deliverable config under the fixed
 augmentation. Until then, the honest statement is that retention is proven and the
 accuracy numbers predate the fix.
+
+**Addendum — making the comparison honest.** The first attempt at this run
+inherited a bug I introduced: `MosaicSchedule.apply()` cleared
+`mixup`/`cutmix`/`copy_paste` unconditionally, so with mosaic off it also
+discarded the config's explicit `cutmix: 0.3`. That would have compared
+"mosaic on + cutmix on" against "mosaic off + cutmix off" — two variables, not
+one. The run was killed at epoch 1 and restarted after the fix (commit
+`eb4211c`).
+
+The restarted run is single-variable by construction. Diffing the resolved
+configs of the baseline and the comparison:
+
+```
+augment.mosaic: None -> 0.0
+run_dir/tag:    (run names only)
+```
+
+Nothing else differs, so the result isolates mosaic.
