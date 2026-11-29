@@ -13,7 +13,7 @@ config.local.yaml
 config.docker.yaml
 
 # local runtime state
-data/
+/data/
 previews/
 golden/
 *.db

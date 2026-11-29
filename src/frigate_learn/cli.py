@@ -1216,6 +1216,142 @@ def _register_audit() -> None:
 _register_audit()
 
 
+def _import_new_training():
+    """Import the independent training package, which lives at the repo root.
+
+    ``new_training`` is deliberately outside ``src/`` (decision D-001) and is not
+    part of the installed distribution, so a plain ``import new_training`` only
+    works when the repo root is on ``sys.path``. The candidates below cover the
+    three ways this bridge is used: an editable install, a source checkout
+    invoked from a subdirectory, and an installed wheel running next to the
+    source tree.
+    """
+    import sys
+
+    try:
+        import new_training  # noqa: F401
+
+        from new_training import train as new_train
+
+        return new_train
+    except ImportError:
+        pass
+
+    candidates = [Path.cwd(), *Path.cwd().parents]
+    candidates += [Path(__file__).resolve().parents[2], *Path(__file__).resolve().parents]
+    for candidate in candidates:
+        if (candidate / "new_training" / "__init__.py").is_file():
+            if str(candidate) not in sys.path:
+                sys.path.insert(0, str(candidate))
+            from new_training import train as new_train
+
+            return new_train
+    raise click.ClickException(
+        "the independent trainer (new_training) was not found. It ships in the "
+        "frigate-learn source tree, so run this from a checkout that contains "
+        "new_training/ (see docs/new_training/MASTER_HANDOFF.md)."
+    )
+
+
+@cli.command("train-v2")
+@click.argument("model")
+@click.argument("dataset_version")
+@click.option("--epochs", type=int, default=None)
+@click.option("--imgsz", type=int, default=None)
+@click.option("--batch", type=int, default=None)
+@click.option(
+    "--device",
+    default=None,
+    help="Training device: auto (default), mps, cuda, cuda:0, cpu.",
+)
+@click.option(
+    "--mps",
+    is_flag=True,
+    default=False,
+    help="Train on Apple Metal (MPS); warns and falls back if unavailable.",
+)
+@click.option("--freeze", type=int, default=None)
+@click.option("--dry-run", "dry_run", flag_value=True, default=True, help="Dry-run (default).")
+@click.option("--real", "dry_run", flag_value=False, help="Actually train (needs ultralytics).")
+@click.option("--resume", "resume", default=None, type=click.Path(file_okay=False),
+              help="Resume from a run directory (uses checkpoints/resume_state.pt).")
+@click.option("--tag", default=None, help="Run name suffix. Default is the dataset version.")
+@click.option("--evaluate", "evaluate", is_flag=True, default=False,
+              help="After training, write the original-vs-student report.")
+@click.option("--holdout-cameras", "holdout_cameras", default=None,
+              help="Comma-separated cameras to hold out for generalization evaluation.")
+@click.option("--validate-only", "validate_only", is_flag=True, default=False,
+              help="Skip training; validate --weights and write a report.")
+@click.option("--weights", "weights", default=None,
+              help="Weights for --validate-only (default: the run's best.pt).")
+@click.option("--allow-untested-ultralytics", "allow_untested", is_flag=True, default=False,
+              help="Proceed on an in-range but untested ultralytics version.")
+@click.option("-v", "--verbose", "verbose", is_flag=True, default=False)
+@click.pass_context
+def train_v2(
+    ctx: click.Context,
+    model: str,
+    dataset_version: str,
+    epochs: int | None,
+    imgsz: int | None,
+    batch: int | None,
+    device: str | None,
+    mps: bool,
+    freeze: int | None,
+    dry_run: bool,
+    resume: str | None,
+    tag: str | None,
+    evaluate: bool,
+    holdout_cameras: str | None,
+    validate_only: bool,
+    weights: str | None,
+    allow_untested: bool,
+    verbose: bool,
+) -> None:
+    """Train MODEL on DATASET_VERSION with the independent KD + L2-SP pipeline.
+
+    Interface-compatible with ``train`` (same arguments, same run directory, same
+    ``weights/best.pt`` + ``results.csv``), but with its own epoch loop, sampler
+    and resumable checkpoints. Extra knobs live in a ``new_training:`` block in
+    the YAML config; existing configs work unchanged.
+    """
+    if mps and device:
+        raise click.UsageError("--mps and --device are mutually exclusive; use one or the other")
+    if mps:
+        device = "mps"
+    new_train = _import_new_training()
+    config_path = ctx.obj.get("config") if ctx.obj else None
+    argv = [model, dataset_version]
+    if config_path:
+        argv += ["--config", str(config_path)]
+    for flag, value in (
+        ("--epochs", epochs),
+        ("--imgsz", imgsz),
+        ("--batch", batch),
+        ("--device", device),
+        ("--freeze", freeze),
+        ("--resume", resume),
+        ("--tag", tag),
+        ("--holdout-cameras", holdout_cameras),
+        ("--weights", weights),
+    ):
+        if value is not None:
+            argv += [flag, str(value)]
+    if dry_run:
+        argv.append("--dry-run")
+    else:
+        argv.append("--real")
+    if evaluate:
+        argv.append("--evaluate")
+    if validate_only:
+        argv.append("--validate-only")
+    if allow_untested:
+        argv.append("--allow-untested-ultralytics")
+    if verbose:
+        argv.append("--verbose")
+    ctx.exit(new_train.main(argv))
+
+
 def main() -> None:
     cli()
 
