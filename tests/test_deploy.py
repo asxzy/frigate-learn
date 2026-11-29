@@ -350,6 +350,55 @@ def test_compile_hailo_dispatches_to_docker_on_macos(tmp_path, monkeypatch):
     assert lines[0].endswith("hailo parser onnx best.onnx --net-name best --hw-arch hailo8 -y")
 
 
+def test_compile_hailo_docker_mounts_absolute_host_path(tmp_path, monkeypatch):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    mount_log = tmp_path / "mount.log"
+    docker = bin_dir / "docker"
+    docker.write_text(
+        "#!/usr/bin/env python3\n"
+        "import os, pathlib, sys\n"
+        "FAKE_HEF = b'FAKE-HEF\\nHAILO_NET_FLOW_YOLOV8_NMS\\nyolov8_nms_postprocess\\n'\n"
+        "args = sys.argv[1:]\n"
+        "idx = args.index('-v')\n"
+        "host_dir = args[idx + 1].rsplit(':', 1)[0]\n"
+        f"pathlib.Path({str(mount_log)!r}).write_text(host_dir)\n"
+        "argv = args[idx + 5:]\n"
+        "os.chdir(host_dir)\n"
+        "stage = argv[1]\n"
+        "if stage == 'parser':\n"
+        "    net = argv[argv.index('--net-name') + 1]\n"
+        "    pathlib.Path(net + '.har').write_bytes(b'har')\n"
+        "elif stage == 'optimize':\n"
+        "    out = argv[argv.index('--output-har-path') + 1]\n"
+        "    pathlib.Path(out).write_bytes(b'har')\n"
+        "elif stage == 'compiler':\n"
+        "    outdir = argv[argv.index('--output-dir') + 1]\n"
+        "    net = argv[2].rsplit('_optimized', 1)[0]\n"
+        "    pathlib.Path(outdir, net + '.hef').write_bytes(FAKE_HEF)\n"
+        "else:\n"
+        "    sys.exit(1)\n",
+        encoding="utf-8",
+    )
+    docker.chmod(docker.stat().st_mode | stat.S_IEXEC)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.chdir(tmp_path)
+
+    out_dir = Path("out")
+    out_dir.mkdir()
+    (out_dir / "best.onnx").write_bytes(b"# fake onnx")
+    compile_hailo(
+        out_dir / "best.onnx", out_dir, dry_run=False, imgsz=320,
+        docker_image="frigate-learn-hailo-dfc:3.34.0",
+    )
+
+    host_side = mount_log.read_text(encoding="utf-8")
+    assert Path(host_side).is_absolute(), (
+        f"docker -v needs an absolute host path, got {host_side!r}"
+    )
+
+
 def test_compile_hailo_docker_requires_docker_binary(tmp_path, monkeypatch):
     onnx = tmp_path / "best.onnx"
     onnx.write_bytes(b"# fake onnx")

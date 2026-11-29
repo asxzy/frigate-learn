@@ -352,9 +352,10 @@ class _DfcRunner:
 
     def run(self, argv: list[str], cwd: Path) -> subprocess.CompletedProcess:
         if self.uses_docker:
+            host_dir = Path(cwd).resolve()
             command = [
                 "docker", "run", "--rm", "--platform", "linux/amd64",
-                "-v", f"{cwd}:/work", "-w", "/work", self.docker_image, *argv,
+                "-v", f"{host_dir}:/work", "-w", "/work", self.docker_image, *argv,
             ]
             proc = subprocess.Popen(
                 command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
