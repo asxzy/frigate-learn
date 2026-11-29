@@ -913,3 +913,48 @@ the `cv3.<level>.2` projection rows, pins `BatchNorm.momentum = 0.0`, and re-app
 
 **Verified.** 1 epoch, 826 val images: **0 of 28 classes lost**, where the same
 config with a trainable trunk lost 25.
+
+---
+
+## KI-031 — `close_mosaic` was accepted, resolved, and never read
+
+**The bug.** `training.augment.close_mosaic` passed `filter_augment`, was written
+into `config_resolved.yaml` and into the ultralytics hyperparameter namespace, and
+no code ever read it. `mosaic` was not in `training.augment` at all, so
+`_hyperparameters` left it at ultralytics' default of `1.0`. Every production run
+therefore trained with mosaic on for **every epoch**, while its resolved config
+documented a schedule it never ran.
+
+**How it was found.** Not by a test. It surfaced while answering "should we change
+the default epochs?", by grepping for `close_mosaic` after noticing the resolved
+config disagreed with the documented behaviour. The bug had no failing test, which
+is exactly why it survived a 50-epoch production run.
+
+**Why it matters more than it looks.** Ultralytics disables mosaic for the final
+`close_mosaic` epochs because mosaic-composed images hurt the last stretch of
+fine-tuning. Beyond that, this repository's own invariant is that training input
+must match what Frigate's detector receives — the cropped region image. A 2x2
+mosaic of four crops is not that image, so mosaic at `1.0` violated the invariant
+for the entire run, not just the tail.
+
+**Fix.** `new_training/data/loader.py` gains `MosaicSchedule`:
+`closes_at() = total_epochs - close_mosaic`, and `LoaderBundle.set_epoch` rebuilds
+the train transforms at that boundary. Two supporting corrections:
+
+* `DEFAULT_MOSAIC` is `0.0`, not ultralytics' `1.0`. Mosaic is opt-in for this
+  pipeline; inheriting a default that contradicts the training-domain invariant
+  was the second half of the bug.
+* `persistent_workers` is disabled when the schedule actually changes value.
+  Workers fork a copy of the dataset, so a transform rebuilt in the main process
+  would never reach them — mosaic would stay on while the log reported it closed.
+  That would have been the same silent-no-op shape one layer down.
+
+**Verified.** 15 unit tests in `unit/test_mosaic_schedule.py` plus one integration
+test in `integration/test_train_run.py`. Each was revert-verified: removing the
+`set_epoch` wiring fails the two schedule tests, restoring `DEFAULT_MOSAIC = 1.0`
+fails the default-off tests, and removing the `mosaic` event log fails the
+integration test.
+
+**Not yet measured.** Whether turning mosaic off changes accuracy on `v022s`. The
+50-epoch run's curve was produced under mosaic-always-on, so its result is not a
+like-for-like baseline for the fixed pipeline. That comparison is the next run.

@@ -150,6 +150,22 @@ class LoaderBundle:
             set_epoch = getattr(sampler, "set_epoch", None)
             if callable(set_epoch):
                 set_epoch(epoch)
+        self._apply_mosaic(epoch)
+
+    def _apply_mosaic(self, epoch: int) -> None:
+        """Drive the mosaic schedule, if one was built.
+
+        Kept separate from the sampler loop because a bundle may be constructed
+        without a schedule (the loader builder attaches it), and because the
+        transform rebuild must happen in the main process before workers fork.
+        """
+        schedule = getattr(self, "mosaic_schedule", None)
+        if schedule is None:
+            return
+        dataset = getattr(self.train, "dataset", None)
+        if dataset is None:
+            return
+        schedule.apply(epoch, dataset)
 
 
 def compute_signature(samples: Iterable[SampleMeta]) -> str:

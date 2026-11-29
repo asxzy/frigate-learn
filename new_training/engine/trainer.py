@@ -523,7 +523,14 @@ class Trainer:
             sampling=self.config.new.sampling,
             augment_hyp=self.config.augment,
             device=self._resolved_device,
+            mosaic=self.config.augment.get("mosaic"),
+            close_mosaic=int(self.config.augment.get("close_mosaic") or 0),
+            total_epochs=int(self.config.epochs),
         )
+        if self.logger is not None:
+            schedule = getattr(self._loaders, "mosaic_schedule", None)
+            if schedule is not None:
+                self.logger.log_event("mosaic", **schedule.to_dict())
 
         self._class_mask = self._build_class_mask(model, names)
         self._report_class_support(names)

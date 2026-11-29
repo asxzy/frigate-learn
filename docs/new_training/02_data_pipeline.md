@@ -420,14 +420,43 @@ ratio_pad}`.
 `augment_hyp` may be a plain `dict` (what `config.filter_augment` produces), so
 callers never construct an `IterableSimpleNamespace`.
 
+### 7.3.1 Mosaic is scheduled, not inherited
+
+Mosaic pastes four images into one, which is not the single cropped region the
+deployed detector receives, so `DEFAULT_MOSAIC` is **`0.0`** here rather than
+ultralytics' `1.0`. It is opt-in through `training.augment.mosaic`.
+
+When it is on, `training.augment.close_mosaic` is honoured: `MosaicSchedule`
+computes the first epoch that runs without mosaic (`total_epochs - close_mosaic`)
+and `LoaderBundle.set_epoch` rebuilds the train transforms at that boundary,
+which is ultralytics' own `_close_dataloader_mosaic` behaviour. The boundary
+closes `mixup`/`cutmix`/`copy_paste` with it unless they were set explicitly,
+because those compose on the mosaic pipeline.
+
+Two consequences worth knowing:
+
+* **`persistent_workers` is disabled when the schedule actually changes value.**
+  Workers fork a copy of the dataset, so a transform rebuilt in the main process
+  would never reach them and mosaic would stay on while the log said otherwise.
+  A run that never closes mosaic keeps persistent workers.
+* **The schedule is logged** as a `mosaic` event in `events.jsonl` and into
+  `LoaderReport.sampling["mosaic"]`, so a run's artifacts state what it actually
+  did. If the event is missing, the schedule is not wired.
+
+Before this existed, `close_mosaic` was whitelisted by `filter_augment`, copied
+into the hyperparameters and the resolved config, and read by nothing (KI-031).
+Every run trained on composites for its whole duration.
+
 ### 7.4 Workers, generator, seeding
 
 `torch.Generator` seeded with `seed` is passed to every loader.
 `worker_init_fn=new_training.seed.seed_worker` and `persistent_workers=True` +
 `prefetch_factor=2` are set only when `workers > 0`; at `workers == 0` no worker
 kwargs are passed at all, because torch rejects `persistent_workers` without
-workers. The sampler's `__iter__` runs in the **main** process either way, so
-`set_epoch` before iterating is what makes the epoch order effective — the
+workers. `persistent_workers` is also suppressed when the mosaic schedule changes
+value mid-run (§7.3.1). The sampler's `__iter__` runs in the **main** process
+either way, so `set_epoch` before iterating is what makes the epoch order
+effective — the
 worker seed only affects augmentation RNGs. Equivalence of
 `workers=0` and `workers=2` batch order is asserted.
 

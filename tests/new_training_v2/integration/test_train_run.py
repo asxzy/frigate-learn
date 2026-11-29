@@ -343,3 +343,24 @@ def test_metrics_jsonl_has_exactly_one_row_per_epoch(tmp_path):
         f"metrics.jsonl should hold one row per epoch in order, got {epochs} "
         f"({len(rows)} rows for 3 epochs)"
     )
+
+
+def test_the_mosaic_schedule_is_recorded_in_the_run_events(trained):
+    """KI-031: the config claimed a mosaic schedule the run never executed.
+
+    Reading the event back from disk, rather than inspecting the trainer, is the
+    point: the value must survive the whole path from config to artifact.
+    """
+    events = [
+        json.loads(line)
+        for line in (trained.run_dir / "logs" / "events.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if line.strip()
+    ]
+    mosaic = [event for event in events if event.get("kind") == "mosaic"]
+    assert mosaic, "the run recorded no mosaic event; the schedule is not wired"
+    record = mosaic[0]
+    assert set(record) >= {"mosaic", "close_mosaic", "total_epochs", "closes_at"}
+    assert record["mosaic"] == 0.0
+    assert record["total_epochs"] == 1

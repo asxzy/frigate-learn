@@ -240,6 +240,11 @@ Full reasoning and alternatives: `08_decisions.md`.
    top level breaks collection-only installs. Import lazily.
 7. **Sampler order is a pure function of `(dataset signature, seed, epoch)`.**
    Never use the global RNG, never use `hash()` (salted per process).
+8. **A config key that reaches the resolved config is not thereby applied.**
+   `close_mosaic` was whitelisted, copied into the hyperparameters and written to
+   `config_resolved.yaml` while nothing read it (KI-031). Any `training.augment`
+   key this pipeline claims to honour needs a test that reads the *built
+   transform*, not the config value.
 
 ## 9. Known limitations (read before promising anything)
 

@@ -454,6 +454,12 @@ def filter_augment(augment: Mapping[str, Any] | None) -> dict[str, Any]:
     Unknown keys are dropped (the legacy trainer warns; the caller logs the
     dropped keys). ``copy_paste``/``erasing``/``auto_augment`` are inert for
     detection in this ultralytics line and are dropped for the same reason.
+
+    ``mosaic`` and ``close_mosaic`` survive so the loader can act on them: they
+    are consumed by ``data.loader.MosaicSchedule``, not passed to ultralytics as
+    dataset hyperparameters. ``close_mosaic`` is validated here because a value
+    the schedule cannot honour must fail at parse time rather than silently
+    never close mosaic.
     """
     inert = {"copy_paste", "erasing", "auto_augment"}
     out: dict[str, Any] = {}
@@ -470,7 +476,19 @@ def filter_augment(augment: Mapping[str, Any] | None) -> dict[str, Any]:
                 out[key] = expected(value)
             except (TypeError, ValueError):
                 continue
+    _validate_augment(out)
     return out
+
+
+def _validate_augment(out: Mapping[str, Any]) -> None:
+    mosaic = out.get("mosaic")
+    if mosaic is not None and not 0.0 <= float(mosaic) <= 1.0:
+        raise ConfigError(f"training.augment.mosaic must be in [0, 1], got {mosaic}")
+    close = out.get("close_mosaic")
+    if close is not None and int(close) < 0:
+        raise ConfigError(
+            f"training.augment.close_mosaic must be >= 0, got {close}"
+        )
 
 
 def dropped_augment_keys(augment: Mapping[str, Any] | None) -> list[str]:

@@ -1888,3 +1888,49 @@ tug-of-war between loss terms. Scalar weights cannot achieve this because they
 trade against the detection loss on every step; freezing does not trade at all.
 
 **Implemented** as `new_training.class_support.trunk: frozen` (D-044).
+
+---
+
+## EXP-039 — the augmentation the runs actually used was not the one configured
+
+**Question.** Raised while answering "should the default training parameters
+change?": what augmentation did the production runs really apply?
+
+**Measurement.** `close_mosaic` appears exactly once in `new_training/` outside
+bytecode: in `LEGACY_AUGMENT_TYPES`, the `filter_augment` whitelist. Nothing reads
+it. `mosaic` was absent from `training.augment` entirely. Resolving the production
+config through the real code path:
+
+```
+config training.augment : {cutmix: 0.3, scale: 0.7, ..., close_mosaic: 15}
+after filter_augment    : unchanged
+effective hyperparameters:
+  mosaic       = 1.0     <-- active for every epoch, never scheduled
+  close_mosaic = 15      <-- dead
+```
+
+**Finding.** Every run in this document — including the 50-epoch `v2-kd` baseline
+and the 12-epoch `trunk-sup12` deliverable — trained with mosaic at `1.0` for its
+entire duration, while its resolved config recorded `close_mosaic: 15`.
+
+**What this does and does not invalidate.**
+
+| claim | status |
+|---|---|
+| Retention is structural, and `trunk: frozen` achieves it | **unaffected** — measured by per-class firing counts against the teacher, which do not depend on augmentation |
+| The 50-epoch run lost 25 of 28 classes | **unaffected** — the loss is measured on val, and augmentation cannot hide a class collapse |
+| `mAP50-95 0.4479` (old) vs `0.5141` (deliverable) | **directionally sound, not a clean comparison** — both ran under mosaic-always-on, so they are comparable to each other, but neither represents the fixed pipeline |
+| "12 epochs beats 50 epochs" | **holds as measured**, but both arms were mis-augmented, so the margin is not attributable to epoch count alone |
+
+The retention result stands because it never depended on the aggregate metric. The
+accuracy comparison needs a re-run under the corrected augmentation before any
+number is quoted as the pipeline's capability.
+
+**Fix and verification.** `MosaicSchedule` + `DEFAULT_MOSAIC = 0.0`, 16 tests, each
+revert-verified (KI-031, D-046). Confirmed on a real build that the built `Mosaic`
+transform goes `p = 1.0` → `0.0` at the computed boundary, not merely that the
+hyperparameter changed.
+
+**Open.** A like-for-like run of the deliverable config under the fixed
+augmentation. Until then, the honest statement is that retention is proven and the
+accuracy numbers predate the fix.

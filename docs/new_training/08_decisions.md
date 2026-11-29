@@ -1141,3 +1141,38 @@ one that fires on none, because it produces alerts a human must dismiss.
 the column, and the class survives exactly (`bicycle` 23→23, `bus` 11→11,
 `truck` 223→221). If the class matters operationally, collect training data for it
 first; there is no configuration that substitutes for samples.
+
+---
+
+## D-046 — mosaic is off by default, and `close_mosaic` is a schedule the loader owns
+
+**Decision.** `DEFAULT_MOSAIC = 0.0` in `new_training/data/loader.py`. Mosaic is
+opt-in via `training.augment.mosaic`. When it is on, `close_mosaic` is executed as
+a real epoch-indexed schedule by `MosaicSchedule`/`LoaderBundle.set_epoch`, and the
+effective value is recorded in `events.jsonl` and `LoaderReport.sampling`.
+
+**Why off by default.** Mosaic pastes four images into one. Frigate's detector is
+handed a single cropped region at inference, and this repository's training-domain
+invariant is that training input matches inference 100%. A default of `1.0`
+inherited from ultralytics silently violates that invariant on every run. A
+default that contradicts the deployment's own contract is not a safe default, even
+when it is the upstream one.
+
+**Why the schedule belongs to the loader, not to ultralytics.** This pipeline
+owns its `DataLoader` construction and does not call `BaseTrainer`, so
+`_close_dataloader_mosaic` never runs. Ultralytics' `close_mosaic` is therefore
+inert here by construction; passing the key through and assuming it works is what
+produced KI-031. The loader is the only layer that can rebuild the transforms, so
+it is the layer that owns the schedule.
+
+**Why `persistent_workers` follows the schedule.** A worker process holds a fork
+of the dataset. Rebuilding `dataset.transforms` in the main process does not reach
+it. Leaving persistent workers on would make the schedule silently ineffective at
+exactly the moment it matters, which is the KI-031 failure mode one layer down.
+
+**Cost.** Mosaic is a strong augmentation for a small dataset, and turning it off
+may reduce the effective variety seen per epoch. That is a real trade, and it is
+the right side of it: the pipeline's stated constraint is input-distribution
+fidelity, and augmentation that changes the input distribution is in tension with
+it. If mosaic turns out to help on `v022s`, it can be enabled explicitly with
+`mosaic: 1.0` and the schedule will still close it correctly.

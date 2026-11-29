@@ -64,3 +64,19 @@ The single failure is pre-existing and environmental
 
 **Retention is solved.** The deliverable (`config_v2_trunk.yaml`) beats the teacher on
 the configured classes and loses nothing. Full detail in `11_retention_delivery.md`.
+
+## Augmentation correctness (found while reviewing the epoch-count question)
+
+| Task | Status | Evidence |
+|---|---|---|
+| Find that `close_mosaic` was never read | **done** | one occurrence in `new_training/` (the whitelist); `mosaic` absent from config so it stayed at `1.0` — KI-031 |
+| Confirm it affected the production runs | **done** | `config_resolved.yaml` recorded `close_mosaic: 15`; effective hyperparameters had `mosaic = 1.0` for all epochs |
+| Implement the schedule | **done + tested** | `MosaicSchedule`, `LoaderBundle.set_epoch`, `DEFAULT_MOSAIC = 0.0` |
+| Prevent the worker-fork no-op | **done** | `persistent_workers` suppressed when the schedule changes value |
+| Make it verifiable from artifacts | **done** | `mosaic` event in `events.jsonl`, `LoaderReport.sampling["mosaic"]` |
+| Revert-verify every test | **done** | removing the wiring / restoring `DEFAULT_MOSAIC=1.0` / dropping the event each fail a test |
+| Like-for-like accuracy re-run under the fix | **running** | `yolov8s-trunk-nomosaic`, `config_v2_trunk_mosaic.yaml` |
+
+**Retention is unaffected by this fix** — it is measured by per-class firing counts
+against the teacher, which augmentation cannot fake. The accuracy numbers that
+predate the fix are directionally sound but are not the fixed pipeline's numbers.
