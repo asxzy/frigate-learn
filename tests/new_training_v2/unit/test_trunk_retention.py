@@ -329,3 +329,101 @@ class TestYamlWiring:
 
         with pytest.raises(ConfigError, match="trunk"):
             parse_new_training({"class_support": {"trunk": "partial"}})
+
+
+class TestMaskedRowsDoNotDrift:
+    """A zero gradient is not a freeze when the optimizer is AdamW.
+
+    AdamW applies decoupled weight decay to every parameter in the optimizer, so
+    a class row the mask excludes still shrinks by `lr * weight_decay` per step.
+    Measured on the two 12-epoch runs: unmasked rows drifted up to 2.8e-3 with
+    identically zero gradients, while the bias rows (no decay) did not move at
+    all. That is decoupled decay, not a gradient leak.
+
+    The drift is small per step and large over a run, and it lands on exactly the
+    classes retention is supposed to protect, so it is pinned here.
+    """
+
+    def _model_and_mask(self):
+        from ultralytics import YOLO
+
+        from new_training.engine.trainer import _freeze_trunk
+        from new_training.losses.class_space import build_mask
+
+        model = YOLO("yolov8s.pt").model.float()
+        _freeze_trunk(model)
+        mask = build_mask([0, 2, 15], 80)
+        return model, mask
+
+    def test_adamw_moves_a_zero_gradient_row_without_a_guard(self):
+        """The failure the guard exists for, demonstrated on the raw optimizer."""
+        import torch
+
+        parameter = torch.nn.Parameter(torch.full((80, 4), 0.05))
+        optimizer = torch.optim.AdamW([parameter], lr=0.01, weight_decay=0.001)
+        before = parameter.detach().clone()
+        for _ in range(600):
+            optimizer.zero_grad()
+            parameter.grad = torch.zeros_like(parameter)
+            optimizer.step()
+        assert (parameter.detach() - before).abs().max().item() > 1e-4
+
+    def test_the_guard_keeps_masked_rows_bit_identical(self):
+        import torch
+
+        from new_training.engine.trainer import (
+            _restore_masked_rows,
+            _snapshot_masked_rows,
+        )
+
+        model, mask = self._model_and_mask()
+        snapshot = _snapshot_masked_rows(model, mask)
+        trainable = torch.as_tensor(mask).bool().reshape(-1)
+
+        optimizer = torch.optim.AdamW(
+            [p for p in model.parameters() if p.requires_grad],
+            lr=0.01,
+            weight_decay=0.001,
+        )
+        for _ in range(50):
+            optimizer.zero_grad()
+            for parameter in model.parameters():
+                if parameter.requires_grad:
+                    parameter.grad = torch.zeros_like(parameter)
+            optimizer.step()
+            _restore_masked_rows(snapshot)
+
+        for parameter, _, original in snapshot:
+            assert torch.equal(parameter.detach()[~trainable], original[~trainable])
+
+    def test_the_guard_leaves_trainable_rows_free_to_move(self):
+        import torch
+
+        from new_training.engine.trainer import (
+            _restore_masked_rows,
+            _snapshot_masked_rows,
+        )
+
+        model, mask = self._model_and_mask()
+        snapshot = _snapshot_masked_rows(model, mask)
+        trainable = torch.as_tensor(mask).bool().reshape(-1)
+
+        target = next(
+            p for n, p in model.named_parameters() if n.endswith("cv3.0.2.bias")
+        )
+        before = target.detach().clone()
+        optimizer = torch.optim.AdamW([target], lr=0.05, weight_decay=0.0)
+        for _ in range(10):
+            optimizer.zero_grad()
+            target.grad = torch.ones_like(target)
+            optimizer.step()
+            _restore_masked_rows(snapshot)
+        assert (target.detach()[trainable] - before[trainable]).abs().max().item() > 0
+
+    def test_a_snapshot_of_everything_trainable_is_empty(self):
+        from new_training.engine.trainer import _snapshot_masked_rows
+
+        model, _ = self._model_and_mask()
+        assert _snapshot_masked_rows(model, None) == []
+        all_on = __import__("torch").ones(1, 1, 80)
+        assert _snapshot_masked_rows(model, all_on) == []

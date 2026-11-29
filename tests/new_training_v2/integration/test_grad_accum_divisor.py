@@ -196,3 +196,132 @@ def test_the_loop_passes_the_group_divisor_to_each_step():
         f"the loop passed divisors {seen}; with 4 batches and grad_accum=3 the "
         "trailing single-batch group must be divided by 1, not by 3"
     )
+
+
+def test_the_loop_restores_masked_class_rows_after_every_step():
+    """The drift guard must be wired into the loop, not merely available.
+
+    `_restore_masked_rows` is tested directly elsewhere, which proves it works
+    but not that the trainer calls it. AdamW's decoupled weight decay moves a
+    masked row on every optimizer step, so a guard that is never invoked is
+    indistinguishable from no guard at all — the same shape as KI-031.
+    """
+    import types
+
+    import torch
+
+    from new_training.engine import trainer as trainer_mod
+
+    class StubState:
+        epoch = 0
+        global_step = 0
+        stopped = False
+        epoch_metrics: dict = {}
+
+        def begin_epoch(self, epoch):
+            self.epoch = epoch
+
+        def advance_batch(self):
+            pass
+
+        def advance_step(self):
+            self.global_step += 1
+
+        def end_epoch(self, **kwargs):
+            self.epoch += 1
+
+    class StubLoaders:
+        batches_per_epoch = 4
+
+        def set_epoch(self, epoch):
+            pass
+
+        @property
+        def train(self):
+            for _ in range(self.batches_per_epoch):
+                yield {"img": torch.zeros(1, 3, 8, 8)}
+
+    class StubOptimizer:
+        class _Inner:
+            param_groups = [{"lr": 0.0}]
+
+            def zero_grad(self, *a, **k):
+                pass
+
+        optimizer = _Inner()
+
+        class _Scaler:
+            @staticmethod
+            def is_enabled():
+                return False
+
+            def unscale_(self, optimizer):
+                pass
+
+            def step(self, optimizer):
+                pass
+
+            def update(self):
+                pass
+
+        scaler = _Scaler()
+
+        def zero_grad(self):
+            pass
+
+        def lr_at(self, epoch):
+            return 0.0
+
+        def step_scheduler(self):
+            pass
+
+    calls: list[int] = []
+
+    class _StopLoop(Exception):
+        pass
+
+    trainer = object.__new__(trainer_mod.Trainer)
+    trainer.config = types.SimpleNamespace(
+        epochs=1,
+        new=types.SimpleNamespace(
+            grad_accum=1, early_stopping=types.SimpleNamespace(patience=0)
+        ),
+        imgsz=8,
+    )
+    trainer.state = StubState()
+    trainer._loaders = StubLoaders()
+    trainer._optimizer = StubOptimizer()
+    trainer._ema = None
+    trainer._device = torch.device("cpu")
+    trainer._history = []
+    trainer._best_metrics = {}
+    trainer._started_at = 0.0
+    trainer.paths = types.SimpleNamespace(root=Path("/tmp"), weights=Path("/tmp"))
+    trainer._student = types.SimpleNamespace(
+        set_train_mode=lambda: None, parameters=lambda: [], model=None
+    )
+    trainer._logger = None
+    trainer.tracker = None
+    trainer._pinned_batch_norm = []
+    trainer._masked_rows = ["sentinel"]
+
+    real_restore = trainer_mod._restore_masked_rows
+    real_clip = torch.nn.utils.clip_grad_norm_
+    torch.nn.utils.clip_grad_norm_ = lambda *a, **k: None
+    trainer_mod._restore_masked_rows = lambda snapshot: calls.append(snapshot)
+    try:
+        trainer._step = lambda batch, divisor: (
+            torch.zeros((), requires_grad=True),
+            {},
+            {},
+        )
+        trainer._validate = lambda epoch: (_ for _ in ()).throw(_StopLoop())
+        try:
+            trainer._loop()
+        except _StopLoop:
+            pass
+    finally:
+        trainer_mod._restore_masked_rows = real_restore
+        torch.nn.utils.clip_grad_norm_ = real_clip
+
+    assert calls == [["sentinel"]] * StubLoaders.batches_per_epoch
