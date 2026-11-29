@@ -40,10 +40,10 @@ This file is the **authoritative** per-task status. `MASTER_HANDOFF.md` §5 summ
 
 ```console
 $ .venv/bin/python -m pytest -p no:warnings 2>&1 | tail -1
-1 failed, 1687 passed, 1 skipped
+1 failed, 1779 passed, 1 skipped
 ```
 
-New-training suite alone: `1032 passed` (0 skips).
+New-training suite alone: `1118 passed` (0 skips).
 Baseline before this work: `1 failed, 655 passed, 1 skipped`.
 The single failure is pre-existing and environmental
 (`tests/test_config.py::test_live_config_background_block`, needs an operator
@@ -58,7 +58,9 @@ The single failure is pre-existing and environmental
 | Prove the mechanism structurally | **done** | teacher trunk + teacher `cv3` norm + student rows reproduced 12/12 frozen classes exactly |
 | Implement `class_support.trunk: frozen` | **done + tested** | `_freeze_trunk`, `_pin_batch_norm`, `_hold_frozen_batch_norm`; `unit/test_trunk_retention.py` (22) |
 | Fix the latent frozen-BatchNorm bug | **done** | ultralytics `_model_train` parity; `_freeze_layers` had left frozen BN in train mode |
-| Verify on real data | **done** | `trunk-sup12`: **0 of 28 classes lost**, `mAP50-95 0.5141` vs teacher `0.4383` |
+| Verify on real data | **done** | `trunk-fixed`: **0 of 28 classes lost**, `mAP50-95 0.5486` vs teacher `0.4383` |
+| Make the freeze exact, not approximate | **done + tested** | AdamW's decoupled decay moved masked rows 2.8e-3 with zero gradient; `_snapshot_masked_rows`/`_restore_masked_rows` hold them bit-identical — KI-032 |
+| Strongest available retention check | **done** | frozen-class logits `torch.equal` to the teacher over 120 crops x 77 classes x 2100 anchors; 20/20 frozen classes reproduce their firing count exactly (100.0%) |
 | In-repo retention instrument | **done** | `tools/retention_eval.py`, reproduces the result |
 | Document the operational rule | **done** | D-045: every class in `classes` must have training samples |
 
@@ -75,8 +77,10 @@ the configured classes and loses nothing. Full detail in `11_retention_delivery.
 | Prevent the worker-fork no-op | **done** | `persistent_workers` suppressed when the schedule changes value |
 | Make it verifiable from artifacts | **done** | `mosaic` event in `events.jsonl`, `LoaderReport.sampling["mosaic"]` |
 | Revert-verify every test | **done** | removing the wiring / restoring `DEFAULT_MOSAIC=1.0` / dropping the event each fail a test |
-| Like-for-like accuracy re-run under the fix | **running** | `yolov8s-trunk-nomosaic`, `config_v2_trunk_mosaic.yaml` |
+| Like-for-like accuracy re-run under the fix | **done** | `trunk-nomosaic` (mosaic off only) 0.5568; `trunk-fixed` (all three fixes) 0.5486 — EXP-039 |
+| Find that `augment.weight_decay` was also dropped | **done** | resolved `0.001`, optimizer used its `5e-4` default — KI-032 |
 
-**Retention is unaffected by this fix** — it is measured by per-class firing counts
-against the teacher, which augmentation cannot fake. The accuracy numbers that
-predate the fix are directionally sound but are not the fixed pipeline's numbers.
+**The delivered number is `trunk-fixed`'s `0.5486`** at best epoch 9, with tail mean
+`0.5356` (highest of the three runs). Mosaic off beat mosaic on in every aggregate
+and at epoch 0; the fixed run is the most stable of the three. Retention went from
+approximate (8/20 frozen classes exactly equal to the teacher) to exact (20/20).

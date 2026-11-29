@@ -242,11 +242,27 @@ Full reasoning and alternatives: `08_decisions.md`.
    Never use the global RNG, never use `hash()` (salted per process).
 8. **A config key that reaches the resolved config is not thereby applied.**
    `close_mosaic` was whitelisted, copied into the hyperparameters and written to
-   `config_resolved.yaml` while nothing read it (KI-031). Any `training.augment`
-   key this pipeline claims to honour needs a test that reads the *built
-   transform*, not the config value.
+   `config_resolved.yaml` while nothing read it (KI-031), and
+   `augment.weight_decay` resolved while `build_optimizer` used its own default
+   (KI-032). Any `training.augment` key this pipeline claims to honour needs a test
+   that reads the *built transform* or the *built optimizer*, not the config value.
+   The audit that closed KI-031/KI-032 checked every key in `training.augment` and
+   `new_training.*` against the source; repeat it when adding a key.
 
-## 9. Known limitations (read before promising anything)
+9. **A zero gradient is not a freeze when the optimizer is AdamW.**
+   Decoupled weight decay applies to every parameter in the optimizer regardless of
+   its gradient, so a masked-out row still shrinks by `lr * weight_decay` per step.
+   Over a 12-epoch run that is ~1% of each weight — enough to move a rare class's
+   firing count (KI-032). `_snapshot_masked_rows`/`_restore_masked_rows` make the
+   freeze exact; the guarantee is verified as bit-identical logits, not as a firing
+   count.
+
+10. **Quote retention as the bit-identical logit check when the guard is on.**
+    Firing counts observe that a class still fires; bit-identical logits prove it
+    cannot have changed. Both are in `11_retention_delivery.md` §1 and §6, and the
+    weaker one is only the right instrument when the guard is off.
+
+## 11. Known limitations (read before promising anything)
 
 See `09_known_issues.md` for the full list with severities. The headlines:
 
@@ -259,7 +275,7 @@ See `09_known_issues.md` for the full list with severities. The headlines:
 - Mid-epoch resume is bounded by the last completed checkpoint; see
   `05_reliability_and_recovery.md` for exactly what is and is not restored.
 
-## 10. Next actions for the picking-up agent
+## 12. Next actions for the picking-up agent
 
 1. Read `TASK_BOARD.md`. It is the authoritative status.
 2. Read `09_known_issues.md`. Do not "fix" a documented limitation without
