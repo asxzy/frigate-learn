@@ -182,3 +182,52 @@ class TestContract:
     def test_invalid_criterion_raises(self):
         with pytest.raises(ValueError):
             camera_metrics([], [gt("i1", "cam-a")], worst_criterion="latency")
+
+
+class TestPerClassIsIndependentOfTheClassFilter:
+    """A class filtered out of NMS must not be reported as a detection failure.
+
+    ``EvaluationSettings.classes`` narrows NMS to the configured classes, so a
+    prediction for an unconfigured class is dropped before scoring. Reporting
+    that class anyway makes its recall look like 0.0 -- a *measurement* artefact
+    that reads exactly like the model having lost the class. Measured on the
+    real run: the stored report said ``bicycle 0.0000`` and ``dog 0.0000`` while
+    the same checkpoint, scored without the filter, matched the teacher exactly
+    (bicycle recall 1.0000 / ap50 0.6023). That is the difference between "this
+    class was destroyed" and "this class was never scored", and getting it wrong
+    is how a retention guarantee gets declared broken when it is intact.
+    """
+
+    def test_a_class_outside_the_filter_is_omitted_not_zeroed(self):
+        truths = [
+            gt("a1", "cam-a", label="person", box=A),
+            gt("a2", "cam-a", label="bicycle", box=B),
+        ]
+        detections = [det("a1", label="person", box=A)]
+        settings = EvaluationSettings(classes=("person",))
+        report = camera_metrics(detections, truths, settings=settings)
+        assert "bicycle" not in report.per_class, (
+            "bicycle was filtered out of NMS, so its 0.0 is an artefact, not a "
+            "measurement; it must not be reported as a per-class failure"
+        )
+        assert "person" in report.per_class
+
+    def test_every_class_is_reported_when_no_filter_is_set(self):
+        truths = [
+            gt("a1", "cam-a", label="person", box=A),
+            gt("a2", "cam-a", label="bicycle", box=B),
+        ]
+        report = camera_metrics(
+            [det("a1", label="person", box=A)], truths, settings=EvaluationSettings()
+        )
+        assert set(report.per_class) == {"person", "bicycle"}
+        assert report.per_class["bicycle"].recall == pytest.approx(0.0)
+
+    def test_a_filtered_class_with_predictions_still_reports_honestly(self):
+        """Omitted because filtered, not because it scored well."""
+        truths = [gt("a1", "cam-a", label="cat", box=A)]
+        detections = [det("a1", label="cat", box=A)]
+        report = camera_metrics(
+            detections, truths, settings=EvaluationSettings(classes=("person",))
+        )
+        assert "cat" not in report.per_class

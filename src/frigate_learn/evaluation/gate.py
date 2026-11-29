@@ -177,6 +177,94 @@ def _deployed_floors(
     return floors
 
 
+def _check_class_retention(
+    candidate: "CandidateResult",
+    baseline: "CandidateResult",
+    limits: DeploymentSettings,
+) -> list[tuple[bool, str]]:
+    """Per-class floors: a class the baseline detects must not be lost.
+
+    The aggregate deltas are dominated by the large classes. On golden, `person`
+    and `car` are 92% of ground truth, so a candidate can take `cat` from 0.52
+    recall to zero and the aggregate moves by less than ``min_map50_delta`` --
+    the gate passes while a configured class has been erased. That is the KI-027
+    failure measured on the real run (bicycle: 522 detections to zero), and no
+    criterion here looked at it.
+
+    A class is compared only when the baseline actually has ground truth for it:
+    a class the golden set never measures cannot be regressed, and treating a
+    zero-count class as a loss would fail every candidate on classes nobody
+    scored.
+    """
+    recall_floor = limits.max_class_recall_drop
+    ap50_floor = limits.max_class_ap50_drop
+    if recall_floor is None and ap50_floor is None:
+        return []
+    base_classes = baseline.metrics.per_class or {}
+    cand_classes = candidate.metrics.per_class or {}
+    if not base_classes:
+        return [
+            (
+                False,
+                "per-class retention requested but the baseline recorded no "
+                "per-class metrics: re-run `frigate-learn benchmark` so the "
+                "baseline is scored per class",
+            )
+        ]
+    out: list[tuple[bool, str]] = []
+    regressed: list[str] = []
+    for label in sorted(base_classes):
+        base = base_classes[label]
+        if int(getattr(base, "count", 0)) <= 0:
+            continue
+        cand = cand_classes.get(label)
+        if cand is None:
+            out.append(
+                (
+                    False,
+                    f"class '{label}' present in the baseline but missing from the "
+                    "candidate's per-class metrics",
+                )
+            )
+            regressed.append(label)
+            continue
+        if recall_floor is not None:
+            delta = float(cand.recall) - float(base.recall)
+            ok = delta >= -abs(recall_floor)
+            out.append(
+                (
+                    ok,
+                    f"class '{label}' recall {cand.recall:.3f} vs {base.recall:.3f} "
+                    f"(delta {delta:+.3f}, floor -{abs(recall_floor):.3f})",
+                )
+            )
+            if not ok:
+                regressed.append(label)
+        if ap50_floor is not None:
+            delta = float(cand.ap50) - float(base.ap50)
+            ok = delta >= -abs(ap50_floor)
+            out.append(
+                (
+                    ok,
+                    f"class '{label}' ap50 {cand.ap50:.3f} vs {base.ap50:.3f} "
+                    f"(delta {delta:+.3f}, floor -{abs(ap50_floor):.3f})",
+                )
+            )
+            if not ok:
+                regressed.append(label)
+    checked = sum(1 for c in base_classes.values() if int(getattr(c, "count", 0)) > 0)
+    if not regressed:
+        out.insert(
+            0,
+            (
+                True,
+                f"class retention: {checked} classes with ground truth held "
+                "within their per-class floors",
+            ),
+        )
+    return out
+
+
 def _check_degenerate(
     degenerate: "DegenerateMetrics | None",
     limits: DeploymentSettings,
@@ -354,6 +442,11 @@ def evaluate_gate(
                 f"fp rate regressed {fp_delta:+.3f} above floor +{limits.max_fp_rate_delta:.3f}"
             )
             ok = False
+
+        for passed, reason in _check_class_retention(candidate, baseline, limits):
+            reasons.append(reason)
+            if not passed:
+                ok = False
 
     return GateResult(passed=ok, candidate=candidate.name, reasons=reasons)
 

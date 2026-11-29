@@ -201,6 +201,7 @@ def _group(
     conf_threshold: float,
     iou_threshold: float,
     ap_detections: Sequence[Detection] | None = None,
+    allowed: set[str] | None = None,
 ) -> CameraGroup:
     metrics = evaluate(_to_predictions(detections), _to_ground_truth(records))
     if ap_detections is not None:
@@ -209,6 +210,8 @@ def _group(
         metrics.map50_95 = ap_metrics.map50_95
     per_class: dict[str, DetectionMetrics] = {}
     for label in sorted({g.label for g in records}):
+        if allowed is not None and label not in allowed:
+            continue
         class_gt = [g for g in records if g.label == label]
         class_det = [d for d in detections if d.label == label]
         class_ap = (
@@ -309,7 +312,10 @@ def camera_metrics(
         overall.map50_95 = ap_overall.map50_95
 
     per_class: dict[str, DetectionMetrics] = {}
+    top_allowed = set(settings.classes) if settings.classes else None
     for label in sorted({g.label for g in gt}):
+        if top_allowed is not None and label not in top_allowed:
+            continue
         class_gt = [g for g in gt if g.label == label]
         class_det = [d for d in detections if d.label == label]
         class_ap = (
@@ -351,6 +357,7 @@ def camera_metrics(
             conf_threshold=threshold,
             iou_threshold=iou_threshold,
             ap_detections=camera_ap,
+            allowed=set(settings.classes) if settings.classes else None,
         )
 
     notes: list[str] = []

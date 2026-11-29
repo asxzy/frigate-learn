@@ -70,7 +70,7 @@ predicts nothing.
 
 from __future__ import annotations
 
-from typing import Any, Iterable, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 
 from ..interfaces import MaskSpec
 
@@ -235,6 +235,35 @@ def describe(mask: Any) -> dict[str, Any]:
     }
 
 
+def supported_classes(
+    classes: Sequence[str],
+    support: Mapping[str, int],
+    min_samples: int = 1,
+) -> tuple[list[str], list[str]]:
+    """Split configured classes into those the data can train and those it cannot.
+
+    A class with no positives cannot be learned and, worse, is actively
+    unlearned: with no positive anywhere the classification term only ever
+    pushes its logit down, so the class collapses to the neutral point (KI-027 —
+    ``bicycle`` went from 522 detections to zero). The mask is the only place
+    that failure is structural rather than advisory: dropping the class from it
+    freezes its row, and a frozen row keeps the pretrained behaviour.
+
+    ``support`` maps class name to the number of training samples containing it.
+    A configured class missing from ``support`` counts as zero — an unknown
+    class must not be granted training just because it was never counted.
+
+    Returns ``(kept, dropped)`` in the order the caller configured them, so the
+    result reads like the config that produced it.
+    """
+    kept: list[str] = []
+    dropped: list[str] = []
+    for name in classes:
+        count = int(support.get(name, 0))
+        (kept if count >= min_samples else dropped).append(str(name))
+    return kept, dropped
+
+
 def spec_for(label_space: str, classes: Sequence[str], model_names: Sequence[str]) -> MaskSpec:
     """Decide whether a run needs a mask at all, and for which columns.
 
@@ -278,5 +307,6 @@ __all__ = [
     "mask_cls_loss_supported",
     "mask_from_names",
     "spec_for",
+    "supported_classes",
     "to_indices",
 ]

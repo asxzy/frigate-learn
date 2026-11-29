@@ -182,3 +182,60 @@ class TestInferenceFollowsTheModelDevice:
             pass
 
         assert _model_device(NoParams()) == "cpu"
+
+
+def _filtered_population():
+    """A population scored with a class filter: bicycle GT exists, predictions do not.
+
+    ``EvaluationSettings.classes`` narrows NMS, so bicycle predictions were never
+    produced. Reporting bicycle's recall as 0.0 is an artefact of the filter, and
+    it is indistinguishable from the model having lost the class.
+    """
+    from new_training.evaluation.predictions import InferencePopulation
+
+    gt = [
+        GTRecord(image_id="i1", label="person", box=_box(0.1, 0.1, 0.4, 0.5), camera="camA", area=0.12),
+        GTRecord(image_id="i2", label="bicycle", box=_box(0.2, 0.2, 0.5, 0.6), camera="camA", area=0.12),
+    ]
+    detections = [
+        Detection(image_id="i1", label="person", box=_box(0.1, 0.1, 0.4, 0.5), confidence=0.9)
+    ]
+    settings = EvaluationSettings(confidence=0.25, iou=0.7, imgsz=320, classes=("person",))
+    return InferencePopulation(
+        detections=detections,
+        ground_truth=gt,
+        image_ids=["i1", "i2"],
+        cameras={"i1": "camA", "i2": "camA"},
+        settings=settings.to_dict(),
+    )
+
+
+def test_a_class_filtered_out_of_nms_is_not_reported_as_a_zero() -> None:
+    """The payload's per_class must agree with the population that was scored.
+
+    Measured on the real run: the stored report said ``bicycle 0.0000`` and
+    ``dog 0.0000`` for a checkpoint that, scored without the filter, matched the
+    teacher exactly (bicycle recall 1.0000 / ap50 0.6023). The zeros came from
+    the filter dropping those predictions before scoring, not from the model.
+    Reading them as a regression is how a working retention guarantee gets
+    declared broken.
+    """
+    from new_training.evaluation.reports import measure
+
+    payload = measure(_filtered_population(), name="student")["payload"]
+    assert "person" in payload["per_class"]
+    assert "bicycle" not in payload["per_class"], (
+        "bicycle was excluded from NMS by settings.classes, so its 0.0 is a "
+        "measurement artefact and must not appear as a per-class failure"
+    )
+
+
+def test_the_top_level_scalars_ignore_filtered_classes_too() -> None:
+    """The aggregate must describe the same classes the per-class block does."""
+    from new_training.evaluation.reports import measure
+
+    payload = measure(_filtered_population(), name="student")["payload"]
+    assert payload["recall"] == pytest.approx(1.0), (
+        "the only scored class (person) was detected perfectly; a recall below "
+        "1.0 means the filtered-out bicycle GT was still counted as a miss"
+    )

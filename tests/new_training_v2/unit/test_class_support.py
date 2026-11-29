@@ -296,3 +296,78 @@ class TestTeacherSilenceIsVisibleAtLaunch:
         )()
         names = {index: name for index, name in enumerate(COCO_INDEX)}
         assert Trainer._teacher_silent_classes(trainer, names) == []
+
+
+class TestSupportDerivedMask:
+    """A configured class the data cannot train must not be left trainable.
+
+    D-045: a zero-support class must be *removed*, not left in the mask. Today
+    that is only a warning in the run log, so a config listing ``bicycle`` on a
+    dataset with no bicycles still trains its column and destroys it (KI-027:
+    measured collapse from 522 detections to zero). The policy belongs in the
+    mask, where a class the data cannot support keeps its frozen row and
+    therefore keeps the teacher's behaviour by construction.
+    """
+
+    def test_a_class_below_the_support_floor_is_excluded_from_the_mask(self):
+        from new_training.losses.class_space import spec_for, supported_classes
+
+        kept, dropped = supported_classes(
+            ["person", "car", "bicycle"],
+            {"person": 3704, "car": 1781, "bicycle": 0},
+            min_samples=1,
+        )
+        assert kept == ["person", "car"]
+        assert dropped == ["bicycle"]
+        spec = spec_for("coco80", kept, list(COCO_INDEX))
+        assert 1 not in spec.indices, "bicycle (index 1) must be frozen, not trainable"
+
+    def test_a_sparse_class_above_the_floor_stays_trainable(self):
+        from new_training.losses.class_space import supported_classes
+
+        kept, dropped = supported_classes(
+            ["person", "cat", "dog"],
+            {"person": 3704, "cat": 108, "dog": 15},
+            min_samples=10,
+        )
+        assert kept == ["person", "cat", "dog"]
+        assert dropped == []
+
+    def test_a_sparse_class_below_the_floor_is_excluded(self):
+        from new_training.losses.class_space import supported_classes
+
+        kept, dropped = supported_classes(
+            ["person", "cat", "dog"],
+            {"person": 3704, "cat": 108, "dog": 3},
+            min_samples=10,
+        )
+        assert kept == ["person", "cat"]
+        assert dropped == ["dog"]
+
+    def test_the_floor_defaults_to_one_so_only_true_zero_support_is_dropped(self):
+        from new_training.config import ClassSupportConfig
+
+        assert ClassSupportConfig().min_train_samples == 1
+
+    def test_a_negative_floor_is_refused(self):
+        from new_training.config import ClassSupportConfig, ConfigError
+
+        with pytest.raises(ConfigError, match="min_train_samples"):
+            ClassSupportConfig(min_train_samples=-1).validate()
+
+    def test_the_block_parses_the_floor(self):
+        from new_training.config import parse_new_training
+
+        settings = parse_new_training({"class_support": {"min_train_samples": 10}})
+        assert settings.class_support.min_train_samples == 10
+
+    def test_an_unsupported_class_is_not_silently_dropped_from_a_strict_run(self):
+        """Dropping a class changes what the model reports; it must be visible."""
+        from new_training.losses.class_space import supported_classes
+
+        kept, dropped = supported_classes(
+            ["person", "car", "bicycle"], {"person": 5, "car": 5, "bicycle": 0},
+            min_samples=1,
+        )
+        assert dropped == ["bicycle"]
+        assert "bicycle" not in kept

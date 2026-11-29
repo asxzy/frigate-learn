@@ -344,3 +344,106 @@ def test_record_deployment_stores_background_metrics(config, db):
     payload = json.loads(row.metrics_json)
     assert payload["background"]["per_class"] == {"cat": 5, "person": 2}
     assert payload["background"]["fp_per_image"] == pytest.approx(0.07)
+
+
+def _with_classes(result, per_class):
+    from frigate_learn.evaluation.metrics import ClassMetrics
+
+    result.metrics.per_class = {
+        name: ClassMetrics(
+            precision=0.5, recall=row["recall"], ap50=row["ap50"], f1=0.5,
+            count=row["count"], false_positives=0, detected=row["count"],
+        )
+        for name, row in per_class.items()
+    }
+    return result
+
+
+class TestPerClassRetention:
+    """The aggregate mean hides a lost class; retention must be its own criterion.
+
+    On golden, `person` and `car` are 92% of ground truth. A candidate can take
+    `cat` from 0.52 recall to 0.0 and the aggregate mAP50 moves by less than
+    `min_map50_delta`, so the existing checks pass. That is exactly the KI-027
+    failure (bicycle: 522 detections to zero) and the gate said nothing.
+    """
+
+    def test_a_collapsed_class_fails_even_when_the_aggregate_is_flat(self):
+        baseline = _with_classes(
+            _result("yolov8l", map50=0.60, recall=0.90),
+            {
+                "person": {"recall": 0.97, "ap50": 0.94, "count": 2158},
+                "car": {"recall": 0.96, "ap50": 0.94, "count": 944},
+                "cat": {"recall": 0.52, "ap50": 0.50, "count": 168},
+            },
+        )
+        candidate = _with_classes(
+            _result("yolov8n", map50=0.60, recall=0.90),
+            {
+                "person": {"recall": 0.97, "ap50": 0.94, "count": 2158},
+                "car": {"recall": 0.96, "ap50": 0.94, "count": 944},
+                "cat": {"recall": 0.0, "ap50": 0.0, "count": 168},
+            },
+        )
+        gate = evaluate_gate(
+            candidate, _limits(max_class_recall_drop=0.10), baseline
+        )
+        assert gate.passed is False
+        assert any("class 'cat' recall" in r for r in gate.reasons)
+
+    def test_retention_within_the_floor_passes(self):
+        baseline = _with_classes(
+            _result("yolov8l"), {"cat": {"recall": 0.52, "ap50": 0.50, "count": 168}},
+        )
+        candidate = _with_classes(
+            _result("yolov8n"), {"cat": {"recall": 0.48, "ap50": 0.47, "count": 168}},
+        )
+        gate = evaluate_gate(candidate, _limits(max_class_recall_drop=0.10), baseline)
+        assert gate.passed is True, gate.reasons
+
+    def test_ap50_retention_is_checked_independently_of_recall(self):
+        baseline = _with_classes(
+            _result("yolov8l"), {"dog": {"recall": 0.81, "ap50": 0.60, "count": 27}},
+        )
+        candidate = _with_classes(
+            _result("yolov8n"), {"dog": {"recall": 0.81, "ap50": 0.10, "count": 27}},
+        )
+        gate = evaluate_gate(candidate, _limits(max_class_ap50_drop=0.10), baseline)
+        assert gate.passed is False
+        assert any("class 'dog' ap50" in r for r in gate.reasons)
+
+    def test_a_class_absent_from_the_baseline_is_not_a_regression(self):
+        """A class the golden set never measures cannot be lost."""
+        baseline = _with_classes(
+            _result("yolov8l"), {"person": {"recall": 0.97, "ap50": 0.94, "count": 100}},
+        )
+        candidate = _with_classes(
+            _result("yolov8n"),
+            {
+                "person": {"recall": 0.97, "ap50": 0.94, "count": 100},
+                "truck": {"recall": 0.0, "ap50": 0.0, "count": 0},
+            },
+        )
+        gate = evaluate_gate(candidate, _limits(max_class_recall_drop=0.10), baseline)
+        assert gate.passed is True, gate.reasons
+
+    def test_retention_is_skipped_when_unset(self):
+        baseline = _with_classes(
+            _result("yolov8l"), {"cat": {"recall": 0.52, "ap50": 0.50, "count": 168}},
+        )
+        candidate = _with_classes(
+            _result("yolov8n"), {"cat": {"recall": 0.0, "ap50": 0.0, "count": 168}},
+        )
+        gate = evaluate_gate(candidate, _limits(), baseline)
+        assert gate.passed is True, gate.reasons
+        assert not any("class '" in r for r in gate.reasons)
+
+    def test_a_clean_candidate_reports_per_class_retention(self):
+        baseline = _with_classes(
+            _result("yolov8l"), {"cat": {"recall": 0.52, "ap50": 0.50, "count": 168}},
+        )
+        candidate = _with_classes(
+            _result("yolov8n"), {"cat": {"recall": 0.52, "ap50": 0.50, "count": 168}},
+        )
+        gate = evaluate_gate(candidate, _limits(max_class_recall_drop=0.10), baseline)
+        assert any("class retention" in r for r in gate.reasons)

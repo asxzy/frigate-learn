@@ -1119,3 +1119,54 @@ its 0.10 floor; `dining table`/`cake` with no floor). Those are real model
 defects, which is the point: the corrected gate now separates "the model
 hallucinates where it will be run" from "the model hallucinates only below the
 threshold we ship".
+
+## KI-035 — retention was guaranteed structurally but nothing enforced or measured it per class
+
+The requirement is "improve the sub-categories without losing the original
+model's capability". Two facts made that unverifiable in practice.
+
+**The guarantee existed.** `class_support.trunk: frozen` freezes every parameter
+outside the per-class projection rows, so a class excluded from the mask keeps a
+frozen row multiplied by frozen features — a frozen logit. Measured on
+`yolov8s-lr3-cos20` over the 826-image val split, teacher vs student:
+
+| class | kind | teacher rec/ap50 | student rec/ap50 |
+|---|---|---|---|
+| bicycle | not in mask | 1.0000 / 0.6023 | **1.0000 / 0.6023** |
+| dog | not in mask | 0.6667 / 0.3778 | **0.6667 / 0.3778** |
+| car | trained | 0.7551 / 0.7126 | 0.8750 / 0.8466 |
+| cat | trained | 0.1429 / 0.1485 | 0.5714 / 0.4761 |
+| person | trained | 0.9453 / 0.8308 | 0.9552 / 0.8708 |
+
+Zero-support classes are bit-identical; every trained class improved. But the
+guarantee depended on the operator remembering to *exclude* a zero-support class,
+and nothing checked that a class had not regressed.
+
+**Defect 1 — zero support was a warning, not a policy.** D-045 says a
+zero-support class must be removed, not left trainable. `_report_class_support`
+logged it and training continued. Listing `bicycle` on a dataset with no bicycles
+therefore trained its column and destroyed it (KI-027: 522 detections to zero).
+`class_support.min_train_samples` (default 1) now excludes any configured class
+below the floor from the mask, so its row stays frozen automatically; dropping
+every class raises instead of running an empty job.
+
+**Defect 2 — the gate had no per-class criterion.** It checked only aggregate
+mAP50/recall. On golden, `person` and `car` are 92% of ground truth, so a
+candidate can erase `cat` and still show a healthy mean — exactly the KI-027
+failure. `deployment.max_class_recall_drop` / `max_class_ap50_drop` now fail a
+candidate whose class falls below the baseline by more than the floor. Classes
+with no baseline ground truth are skipped, because a class the golden set never
+measures cannot be regressed.
+
+**Defect 3 — the filter made retention look broken.** `EvaluationSettings.classes`
+narrows NMS, so predictions for an unconfigured class are never produced. The
+report still listed those classes, scoring their ground truth as pure misses: the
+stored report claimed `bicycle 0.0000` and `dog 0.0000` for a checkpoint whose
+unfiltered scores match the teacher exactly. That is a measurement artefact that
+reads identically to the class having been destroyed. `measure` now scores only
+the classes it filtered to, and `camera_metrics` omits classes outside the
+filter, so per-class and top-level numbers describe the same population.
+
+**Verified.** 3 new tests for the mask policy, 6 for the gate criterion, 2 for the
+filter; each revert-verified (fails without the fix). Full suite 1974 passed,
+1 skipped.

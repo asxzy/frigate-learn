@@ -113,15 +113,18 @@ def measure(
             "counts": population.counts(),
         }
     resolved = settings or EvaluationSettings(**population.settings)
+    ground_truth = population.ground_truth
+    if resolved.classes:
+        ground_truth = [g for g in ground_truth if g.label in set(resolved.classes)]
     camera = camera_metrics(
         population.detections,
-        population.ground_truth,
+        ground_truth,
         settings=resolved,
         ap_detections=population.ap_detections or None,
     )
     fn = false_negative_report(
         population.detections,
-        population.ground_truth,
+        ground_truth,
         settings=resolved,
     )
     payload = build_payload(

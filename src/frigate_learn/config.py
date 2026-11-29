@@ -277,6 +277,16 @@ class DeploymentSettings:
     # structurally cannot contain the input that broke the deployed model.
     # null = not enforced; a missing measurement never counts as a pass.
     max_degenerate_detections: int | None = None
+    # Per-class retention floor. The aggregate deltas above are dominated by the
+    # large classes -- on golden `person` and `car` are 92% of ground truth, so a
+    # candidate can erase `cat` or `dog` and still show a healthy mean. This
+    # makes "the model must not lose a class it used to detect" a criterion
+    # instead of a sentence: any class with ground truth in the baseline must
+    # keep its recall and ap50 within this absolute distance of the baseline's.
+    # null = not enforced. Classes absent from the baseline (count 0) are skipped,
+    # because a class the golden set never measures cannot be regressed.
+    max_class_recall_drop: float | None = None
+    max_class_ap50_drop: float | None = None
     baseline: str = "yolov8l"        # candidate name treated as the deployment baseline
 
 
@@ -934,6 +944,12 @@ def build_config(raw: dict[str, Any], base_dir: Path) -> AppConfig:
     }
     cfg.deployment.max_degenerate_detections = _as_optional_int(
         _pop(dep, "max_degenerate_detections", None)
+    )
+    cfg.deployment.max_class_recall_drop = _as_optional_float(
+        _pop(dep, "max_class_recall_drop", None)
+    )
+    cfg.deployment.max_class_ap50_drop = _as_optional_float(
+        _pop(dep, "max_class_ap50_drop", None)
     )
     cfg.deployment.baseline = str(_pop(dep, "baseline", cfg.deployment.baseline))
 

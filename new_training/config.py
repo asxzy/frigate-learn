@@ -226,7 +226,7 @@ class ClassSupportConfig:
 
     positive_only: bool = False
     trunk: str = "train"
-    trunk: str = "train"
+    min_train_samples: int = 1
 
     def validate(self) -> None:
         allowed = ("train", "frozen")
@@ -234,6 +234,11 @@ class ClassSupportConfig:
             raise ConfigError(
                 f"new_training.class_support.trunk must be one of {allowed}, "
                 f"got {self.trunk!r}"
+            )
+        if self.min_train_samples < 0:
+            raise ConfigError(
+                "new_training.class_support.min_train_samples must be >= 0, "
+                f"got {self.min_train_samples!r}"
             )
 
 
@@ -419,6 +424,7 @@ def parse_new_training(raw: Mapping[str, Any] | None) -> NewTrainingSettings:
     settings.class_support = ClassSupportConfig(
         positive_only=bool(support.get("positive_only", False)),
         trunk=str(support.get("trunk", "train")),
+        min_train_samples=int(support.get("min_train_samples", 1)),
     )
     opt = section("optimizer")
     settings.optimizer = OptimizerConfig(

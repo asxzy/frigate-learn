@@ -1380,11 +1380,25 @@ class Trainer:
         The spec is recorded in the run log either way, because "how many classes
         were actually trainable" is obvious at launch and invisible later.
         """
-        from ..losses.class_space import MaskError, build_mask, spec_for
+        from ..losses.class_space import (
+            MaskError,
+            build_mask,
+            spec_for,
+            supported_classes,
+        )
 
         model_names = [str(names[index]) for index in sorted(names)]
+        floor = int(self.config.new.class_support.min_train_samples)
+        counts = self._class_support_counts(names)
+        kept, dropped = supported_classes(list(self.config.classes), counts, floor)
+        if dropped and not kept:
+            raise TrainerError(
+                "every configured class is below "
+                f"new_training.class_support.min_train_samples={floor} "
+                f"({dropped}); nothing would be trainable"
+            )
         try:
-            spec = spec_for(str(self.config.label_space), list(self.config.classes), model_names)
+            spec = spec_for(str(self.config.label_space), kept, model_names)
         except MaskError as exc:
             raise TrainerError(str(exc)) from exc
         nc = int(getattr(model, "nc", len(model_names)))
@@ -1392,10 +1406,33 @@ class Trainer:
             payload = spec.as_dict()
             payload["frozen_classes"] = max(0, nc - len(spec.indices))
             payload["total_classes"] = nc
+            payload["support_floor"] = floor
+            if dropped:
+                payload["excluded_for_no_support"] = dropped
+                payload["support_counts"] = {name: counts.get(name, 0) for name in dropped}
             self.logger.log_event("class_space", **payload)
+        if dropped and self.logger is not None:
+            self.logger.log(
+                "excluded from the class mask for having fewer than "
+                f"{floor} training samples: "
+                + ", ".join(f"{name}={counts.get(name, 0)}" for name in dropped)
+                + " — their output rows stay frozen, so they keep the pretrained "
+                "behaviour instead of being trained into collapse (KI-027)",
+                level="warn",
+            )
         if not spec.enabled:
             return None
         return build_mask(list(spec.indices), nc, device=self._device)
+
+    def _class_support_counts(self, names: Mapping[int, str]) -> dict[str, int]:
+        """How many training samples contain each configured class."""
+        train = self._sample_set.by_split("train")
+        counts = {name: 0 for name in self.config.classes}
+        for sample in train:
+            for label in sample.labels:
+                if label in counts:
+                    counts[label] += 1
+        return counts
 
     def _report_class_support(self, names: Mapping[int, str]) -> None:
         """Log how many training samples contain each configured class.
@@ -1410,11 +1447,7 @@ class Trainer:
         if self.logger is None:
             return
         train = self._sample_set.by_split("train")
-        counts = {name: 0 for name in self.config.classes}
-        for sample in train:
-            for label in sample.labels:
-                if label in counts:
-                    counts[label] += 1
+        counts = self._class_support_counts(names)
         unsupported = [name for name, count in counts.items() if count == 0]
         sparse = [name for name, count in counts.items() if 0 < count < 10]
         payload: dict[str, Any] = {
