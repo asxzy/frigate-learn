@@ -1865,3 +1865,59 @@ def test_background_api_routes(tmp_path):
     assert r.json()["set"]["configured"] is False
     assert c.get("/api/samples/sources").status_code == 200
     assert c.get("/api/samples?source=background").json()["total"] == 0
+
+
+def _write_run(root: Path, name: str, map50: float, mtime: float | None = None) -> Path:
+    run = root / "data" / "training" / name
+    run.mkdir(parents=True)
+    (run / "results.csv").write_text(
+        "epoch,time,metrics/mAP50(B)\n0,1.0,%.6f\n" % map50, encoding="utf-8"
+    )
+    if mtime is not None:
+        import os
+
+        os.utime(run / "results.csv", (mtime, mtime))
+    return run
+
+
+def test_training_index_orders_by_recency_not_by_name(tmp_path):
+    """The newest run must be first; the UI selects ``runs[0]`` by default.
+
+    The list was sorted by directory name descending, so the dashboard opened on
+    whatever name sorted last. Measured on the real tree: 32 runs, and the
+    default selection was ``yolov8s-v2s-kd`` (best mAP50 0.004) -- a dead early
+    experiment -- while the run actually being watched,
+    ``yolov8l-large-lr3-cos20`` (best 0.693), sat at the bottom of the list.
+    Sorting by name cannot answer "which run is newest"; only mtime can.
+    """
+    cfg = build_config({"data": {"root": "data"}}, tmp_path)
+    _write_run(tmp_path, "yolov8s-zzz-old", 0.10, mtime=1_700_000_000)
+    _write_run(tmp_path, "yolov8l-aaa-new", 0.90, mtime=1_800_000_000)
+    runs = queries.training_index(cfg)["runs"]
+    assert [r["run"] for r in runs] == ["yolov8l-aaa-new", "yolov8s-zzz-old"], (
+        "the most recently written run must come first so the dashboard "
+        "defaults to it instead of to whichever name sorts last"
+    )
+
+
+def test_training_index_reports_a_run_that_is_still_training(tmp_path):
+    """A run without ``run.json`` status, or with ``running``, must be marked live.
+
+    The dashboard only knows about jobs it started itself (the ``jobs`` table),
+    so a run launched from the CLI -- which is how every long training run here
+    starts -- is invisible: the Training view shows its epochs but nothing says
+    it is still in progress, and nothing re-renders it as epochs land.
+    ``run.json`` already records ``status``; the index simply never read it.
+    """
+    cfg = build_config({"data": {"root": "data"}}, tmp_path)
+    live = _write_run(tmp_path, "yolov8l-live", 0.50)
+    (live / "run.json").write_text(
+        json.dumps({"status": "running", "model": "yolov8l"}), encoding="utf-8"
+    )
+    done = _write_run(tmp_path, "yolov8s-done", 0.40)
+    (done / "run.json").write_text(
+        json.dumps({"status": "finished", "model": "yolov8s"}), encoding="utf-8"
+    )
+    by_name = {r["run"]: r for r in queries.training_index(cfg)["runs"]}
+    assert by_name["yolov8l-live"]["active"] is True
+    assert by_name["yolov8s-done"]["active"] is False

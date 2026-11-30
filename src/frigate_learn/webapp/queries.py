@@ -151,35 +151,44 @@ def datasets(config) -> dict:
     return {"versions": versions, "golden": _golden_segment(config)}
 
 
+def _run_status(entry: Path) -> str | None:
+    payload = _read_json(entry / "run.json")
+    if not isinstance(payload, dict):
+        return None
+    status = payload.get("status")
+    return str(status) if status is not None else None
+
+
 def training_index(config) -> dict:
     runs = []
     root = config.resolve(config.data.root, TRAINING_DIR)
     if root.is_dir():
-        for entry in sorted(
-            (d for d in root.iterdir() if d.is_dir()),
-            key=lambda d: d.name,
-            reverse=True,
-        ):
+        for entry in (d for d in root.iterdir() if d.is_dir()):
             results_csv = entry / "results.csv"
             if not results_csv.is_file():
                 continue
             _, rows = _read_csv(results_csv)
             map50s = [r[MAP50_KEY] for r in rows if r.get(MAP50_KEY) is not None]
             model, tag = _split_run(entry.name)
+            mtime = results_csv.stat().st_mtime
+            status = _run_status(entry)
             runs.append(
                 {
                     "run": entry.name,
                     "model": model,
                     "tag": tag,
                     "dataset": tag,
-                    "results_mtime": datetime.fromtimestamp(
-                        results_csv.stat().st_mtime
-                    ).isoformat(),
+                    "results_mtime": datetime.fromtimestamp(mtime).isoformat(),
+                    "results_mtime_epoch": mtime,
                     "latest_map50": map50s[-1] if map50s else None,
                     "best_map50": max(map50s) if map50s else None,
+                    "epochs": len(rows),
                     "has_weights": (entry / "weights" / "best.pt").is_file(),
+                    "status": status,
+                    "active": status == "running",
                 }
             )
+    runs.sort(key=lambda r: (r["results_mtime_epoch"], r["run"]), reverse=True)
     return {"runs": runs}
 
 
@@ -425,6 +434,16 @@ def _to_float_or_str(value: str | None) -> float | str | None:
     except ValueError:
         return value
     return parsed if math.isfinite(parsed) else None
+
+
+def _read_json(path: Path) -> dict | None:
+    if not path.is_file():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return payload if isinstance(payload, dict) else None
 
 
 def _read_before_after(run_dir: Path) -> dict | None:

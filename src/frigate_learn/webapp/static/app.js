@@ -1445,7 +1445,7 @@ async function renderDatasets(sec) {
   sec.appendChild(card);
 }
 
-const trainingState = { run: "", showTable: false };
+const trainingState = { run: "", showTable: false, active: false, epochs: -1 };
 
 async function renderTraining(sec) {
   const listData = await api("/api/training/list");
@@ -1460,11 +1460,15 @@ async function renderTraining(sec) {
   if (!trainingState.run || !runs.some((r) => r.run === trainingState.run)) {
     trainingState.run = runs[0].run;
   }
+  const selected = runs.find((r) => r.run === trainingState.run);
+  trainingState.active = !!(selected && selected.active);
+  trainingState.epochs = selected ? selected.epochs : -1;
   const bar = h("div", "filter-bar");
   bar.appendChild(h("span", null, "run"));
   const select = h("select");
   for (const r of runs) {
-    const opt = h("option", null, `${r.run} (best ${num(r.best_map50)})`);
+    const live = r.active ? " · training" : "";
+    const opt = h("option", null, `${r.run} (best ${num(r.best_map50)}${live})`);
     opt.value = r.run;
     select.appendChild(opt);
   }
@@ -1899,6 +1903,13 @@ async function pollJobs() {
     renderBanner(runningJob);
     if (running && currentView === "overview" && views.overview.loaded) {
       render("overview");
+    }
+    if (currentView === "training" && views.training.loaded) {
+      try {
+        const live = await api("/api/training/list");
+        const tracked = (live.runs || []).find((r) => r.run === trainingState.run);
+        if (tracked && tracked.epochs !== trainingState.epochs) render("training");
+      } catch (e) {}
     }
     if (!running && currentView === "audit" && views.audit.loaded) {
       try {
