@@ -253,7 +253,12 @@ class EvaluationSettings:
 
 @dataclass
 class DeploymentSettings:
-    max_latency_ms: float = 20.0
+    # Host-side latency envelope. ``null`` disables it, and null is the default:
+    # the benchmark times the model with PyTorch on the host CPU, but the
+    # artifact that ships is a HEF compiled for a Hailo-8, and nothing measures
+    # device latency. The number is real; what it predicts about deployment is
+    # not. Set a float to enforce a host-side budget anyway.
+    max_latency_ms: float | None = None
     min_recall_delta: float = -0.01
     min_map50_delta: float = -0.01
     max_cpu_percent: float = 80.0
@@ -920,7 +925,7 @@ def build_config(raw: dict[str, Any], base_dir: Path) -> AppConfig:
     )
 
     dep = _section(raw, "deployment")
-    cfg.deployment.max_latency_ms = float(
+    cfg.deployment.max_latency_ms = _as_optional_float(
         _pop(dep, "max_latency_ms", cfg.deployment.max_latency_ms)
     )
     cfg.deployment.min_recall_delta = float(

@@ -1199,3 +1199,39 @@ poll cannot reset the dropdown or the chart under the cursor.
 `Latest mAP50 0.678 / 15 epochs`; one epoch later, with no reload and no click,
 the same open tab read `16 epochs`. Two new tests fail without the fix; full
 suite 1979 passed, 1 skipped.
+
+## KI-037 — the latency gate measured a machine the model never runs on
+
+`deployment.max_latency_ms: 20` decided whether a candidate could ship. It is
+measured by `evaluation/benchmark.py`, which times `UltralyticsBackend.predict`
+— PyTorch on the host — while the artifact that is actually deployed is a HEF
+compiled by `deploy/hailo.py` for a Hailo-8 NPU. **Nothing in the deploy path
+measures device-side latency**: the manifest records `imgsz`, `hw_arch` and
+hashes, but no timing, and no runtime probe exists.
+
+The numbers that decided deployments:
+
+| model | gate latency (host CPU) | outcome |
+|---|---|---|
+| yolov8s | ~18 ms | accepted |
+| yolov8n | 25.5 ms | rejected as slower than yolov8s |
+| yolov8l | 42.3 ms | rejected |
+
+yolov8n measuring *slower* than yolov8s (25.5ms vs 18ms) is the tell: it has a
+third of the parameters and 2.2 GFLOPs against 7.2. The host number is dominated
+by per-call Python/dispatch overhead, which does not shrink with the model and
+does not exist on the NPU. Hailo's published figures put YOLOv8m at 140 FPS on a
+Hailo-8, and YOLOv8l at 15 FPS on the *weaker* Hailo-8L — so the shipped
+artifact is expected to be comfortably real-time while the gate predicts a
+failure. The measurement is real; what it predicts about deployment is not.
+
+`max_latency_ms` now defaults to **null (not enforced)**, matching the other
+opt-in absolute criteria (`max_background_fp_per_image`,
+`max_degenerate_detections`). A disabled criterion records
+`latency 42.3ms measured but not enforced (host-CPU timing does not predict the
+deployed NPU)` rather than passing silently — a criterion that reports nothing
+is indistinguishable from one that passed. Setting a float restores the old
+behaviour exactly, which the tests pin.
+
+**Verified.** 5 new tests; 3 fail without the fix (the other 2 assert an
+explicit limit still fails, correct by construction). Full suite green.

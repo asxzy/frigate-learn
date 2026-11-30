@@ -208,7 +208,9 @@ What each step produces, measured on the **immutable golden dataset**
 A candidate **PASSes** (`evaluation/gate.py`) when it stays inside the
 `deployment:` envelope in `config.yaml`:
 
-- latency ≤ `max_latency_ms` (20 ms)  — with no baseline this is the only check
+- latency ≤ `max_latency_ms` — **off by default** (`null`). The benchmark times
+  PyTorch on the host CPU, but the artifact that ships is a HEF for a Hailo-8,
+  and nothing measures device-side latency; set a float to enforce a host budget
 - recall ≥ baseline − `min_recall_delta` (−0.01)
 - mAP50 ≥ baseline − `min_map50_delta` (−0.01)
 - fp rate ≤ baseline + `max_fp_rate_delta` (+0.05)

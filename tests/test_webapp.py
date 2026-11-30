@@ -284,11 +284,16 @@ def test_benchmark(seeded):
     result = queries.benchmark(cfg)
     assert result["golden"] == "golden-v001"
     assert result["baseline"] == "yolov8l"
-    assert result["max_latency_ms"] == 20.0
+    assert result["max_latency_ms"] is None
     assert [r["name"] for r in result["results"]] == ["yolov8n", "yolov8s"]
     assert result["results"][0]["metrics"]["map50"] == 0.6
     assert result["pareto"] == ["yolov8s"]
     assert isinstance(result["results_updated_at"], str)
+
+
+def test_benchmark_reports_a_configured_latency_limit(tmp_path):
+    cfg = build_config({"data": {"root": "data"}, "deployment": {"max_latency_ms": 12.5}}, tmp_path)
+    assert queries.benchmark(cfg)["max_latency_ms"] == 12.5
 
 
 def test_benchmark_missing_file_returns_empty(tmp_path):

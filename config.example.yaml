@@ -153,7 +153,11 @@ evaluation:
                               # min_confidence may cost; otherwise: retrain
 
 deployment:
-  max_latency_ms: 20
+  max_latency_ms: null           # null = not enforced. The benchmark times PyTorch
+                                 # on the host CPU; the artifact that ships is a
+                                 # HEF for a Hailo-8 and nothing measures device
+                                 # latency, so this number does not predict
+                                 # deployment. Set a float to enforce it anyway.
   min_recall_delta: -0.01
   min_map50_delta: -0.01
   max_cpu_percent: 80

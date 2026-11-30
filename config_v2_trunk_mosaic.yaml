@@ -75,7 +75,7 @@ evaluation:
   background_conf_floor: 0.05
   background_recall_budget: 0.02
 deployment:
-  max_latency_ms: 20
+  max_latency_ms: null        # null = off: the benchmark times the host CPU, not the Hailo-8
   min_recall_delta: -0.01
   min_map50_delta: -0.01
   max_cpu_percent: 80

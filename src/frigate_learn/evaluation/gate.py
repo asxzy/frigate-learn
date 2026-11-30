@@ -1,7 +1,9 @@
 """Acceptance gate (Phase 11).
 
 A candidate passes only when it stays inside the deployment envelope:
-- latency <= ``deployment.max_latency_ms``
+- latency <= ``deployment.max_latency_ms`` — **opt-in**: null (the default)
+  disables it, because the benchmark times the host CPU while the shipped
+  artifact is a HEF for a Hailo-8, and no device-side timing exists
 - recall not worse than the baseline by more than ``min_recall_delta``
 - mAP50 not worse than the baseline by more than ``min_map50_delta``
 - FP rate not worse than the baseline by more than ``max_fp_rate_delta``
@@ -18,8 +20,9 @@ its own shipped ``min_confidence`` (calibration plus ``hailo.class_min_confidenc
 the same merge ``deploy`` performs), and a class with no deployable floor keeps
 every hit. See KI-034.
 
-With no baseline (first deploy), the metric deltas are skipped and the gate is
-latency/CPU-only — a fresh model must at least fit the latency budget.
+With no baseline (first deploy), the metric deltas are skipped and only the
+absolute criteria and CPU apply — a fresh model is not compared to anything, so
+there is no accuracy floor to miss.
 
 The background criteria exist because the golden deltas are blind to the most
 expensive failure mode. The golden set is built from detection crops, so every
@@ -363,8 +366,15 @@ def evaluate_gate(
     reasons: list[str] = []
     ok = True
 
-    # latency envelope
-    if candidate.latency_ms is not None:
+    # latency envelope (opt-in: the benchmark times the host CPU, not the NPU
+    # the HEF runs on, so it is off unless a float limit is configured)
+    if limits.max_latency_ms is None:
+        if candidate.latency_ms is not None:
+            reasons.append(
+                f"latency {candidate.latency_ms:.1f}ms measured but not enforced "
+                "(host-CPU timing does not predict the deployed NPU)"
+            )
+    elif candidate.latency_ms is not None:
         if candidate.latency_ms <= limits.max_latency_ms:
             reasons.append(
                 f"latency {candidate.latency_ms:.1f}ms <= {limits.max_latency_ms:.1f}ms"

@@ -447,3 +447,59 @@ class TestPerClassRetention:
         )
         gate = evaluate_gate(candidate, _limits(max_class_recall_drop=0.10), baseline)
         assert any("class retention" in r for r in gate.reasons)
+
+
+class TestLatencyIsOptional:
+    """The latency envelope can be switched off, and off must mean off.
+
+    The gate times the model with PyTorch on the host CPU, but the artifact that
+    ships is a HEF compiled for a Hailo-8 accelerator, and nothing in
+    ``deploy/hailo.py`` measures device latency at all. Measured here: yolov8l
+    benchmarks at 42.3ms against a 20ms limit and is rejected, while the same
+    weights are expected to run several times faster than that on the NPU. The
+    number is real; what it predicts about deployment is not. An operator
+    hosting on the Hailo therefore needs to disable the check rather than tune a
+    limit that describes the wrong machine.
+
+    ``null`` is the off switch, matching ``max_background_fp_per_image`` and
+    ``max_degenerate_detections``: a disabled criterion records that it was
+    skipped and cannot fail the candidate.
+    """
+
+    def test_a_breach_is_ignored_when_the_envelope_is_disabled(self):
+        gate = evaluate_gate(
+            _result("yolov8l", map50=0.5, latency=200.0),
+            _limits(max_latency_ms=None),
+            None,
+        )
+        assert gate.passed is True
+        assert any("latency" in r and "not enforced" in r for r in gate.reasons), (
+            "a disabled criterion must say so; silence is indistinguishable "
+            "from a measurement that passed"
+        )
+
+    def test_an_enforced_breach_still_fails(self):
+        gate = evaluate_gate(
+            _result("yolov8l", map50=0.5, latency=200.0),
+            _limits(max_latency_ms=20.0),
+            None,
+        )
+        assert gate.passed is False
+
+    def test_disabled_envelope_is_the_default(self):
+        assert DeploymentSettings().max_latency_ms is None, (
+            "the gate must not reject a Hailo-deployed model on a host-CPU "
+            "timing by default"
+        )
+
+    def test_config_can_disable_the_envelope_with_null(self, tmp_path):
+        from frigate_learn.config import build_config
+
+        cfg = build_config({"deployment": {"max_latency_ms": None}}, tmp_path)
+        assert cfg.deployment.max_latency_ms is None
+
+    def test_config_still_accepts_an_explicit_limit(self, tmp_path):
+        from frigate_learn.config import build_config
+
+        cfg = build_config({"deployment": {"max_latency_ms": 12.5}}, tmp_path)
+        assert cfg.deployment.max_latency_ms == pytest.approx(12.5)
