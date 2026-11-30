@@ -32,6 +32,7 @@ CANDIDATE_WEIGHTS: dict[str, str] = {
     "yolo11n": "yolo11n.pt",
     "yolo11s": "yolo11s.pt",
     "yolo11m": "yolo11m.pt",
+    "yolo11l": "yolo11l.pt",
     "yolov9t": "yolov9t.pt",
     "yolov9s": "yolov9s.pt",
 }
