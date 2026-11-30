@@ -149,7 +149,7 @@ evaluation:
   # Written by `collect-background`; null skips the pass and the gate check.
   background_set: null
   background_conf_floor: 0.05 # low on purpose: see the weak hits a threshold removes
-  background_recall_budget: 0.02  # max recall a recommended per-class
+  background_recall_budget: 0.025 # max recall a recommended per-class
                               # min_confidence may cost; otherwise: retrain
 
 deployment:

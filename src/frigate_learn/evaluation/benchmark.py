@@ -207,6 +207,29 @@ def latest_trained_run(config) -> tuple[str, Path] | None:
     return None if best_entry is None else (best_entry[0], best_entry[1])
 
 
+def base_model_for(name: str) -> Path | None:
+    """The pretrained checkpoint a candidate name was fine-tuned from.
+
+    A candidate name is either a registry entry (``yolov8s`` -> ``yolov8s.pt``)
+    or a trained run (``yolov8s-lr3-cos20`` -> ``yolov8s.pt``, the model the run
+    started from). Returns None when neither can be resolved, so the caller can
+    keep an absolute criterion rather than assume a zero baseline.
+
+    This is deliberately *not* the teacher used for distillation: that is always
+    ``yolov8s.pt`` by decision, whereas the base is whatever architecture the run
+    was built on. ``yolov8l-large-lr3-cos20`` inherits ``yolov8l``'s behaviour,
+    not ``yolov8s``'s.
+    """
+    from ..training.candidates import CANDIDATES
+
+    if name in CANDIDATES:
+        return Path(CANDIDATES[name].weights)
+    for candidate_name in sorted(CANDIDATES, key=len, reverse=True):
+        if name == candidate_name or name.startswith(candidate_name + "-"):
+            return Path(CANDIDATES[candidate_name].weights)
+    return None
+
+
 def weights_for(name: str, config) -> Path:
     """Weights for a benchmark name: a static candidate, or a trained run.
 

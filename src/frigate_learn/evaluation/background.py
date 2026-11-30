@@ -209,19 +209,37 @@ class BackgroundMetrics:
     def detections_for(self, label: str) -> int:
         return int(self.per_class.get(label, 0))
 
-    def deployed_floor(self, label: str) -> float | None:
+    def deployed_floor(self, label: str, budget: float | None = None) -> float | None:
         """The ``min_confidence`` this class ships with, or None if it has none.
 
         Only a floor the calibration cleared counts: a recommendation that costs
         more golden recall than the budget is not a threshold anyone deploys, so
         it must not be used to excuse a detection.
+
+        ``budget`` re-decides that from the stored ``recall_cost``. The
+        ``within_budget`` flag is frozen at benchmark time, so without this a
+        deployment-policy change (``evaluation.background_recall_budget``) would
+        be silently ignored until the next benchmark -- the gate would keep
+        judging a class by a budget that is no longer configured. ``None`` keeps
+        the stored verdict.
         """
         advice = self.thresholds.get(label)
-        if advice is None or not advice.within_budget:
+        if advice is None:
+            return None
+        if budget is None:
+            if not advice.within_budget:
+                return None
+        elif advice.recall_cost > budget + 1e-9:
             return None
         return advice.recommended_min_confidence
 
-    def detections_above_floor(self, label: str, floors: dict[str, float] | None = None) -> int:
+    def detections_above_floor(
+        self,
+        label: str,
+        floors: dict[str, float] | None = None,
+        *,
+        budget: float | None = None,
+    ) -> int:
         """Hits of ``label`` that survive the class's deployed floor.
 
         ``floors`` overrides the calibrated advice (the deploy step merges
@@ -229,11 +247,14 @@ class BackgroundMetrics:
         Falls back to the raw count when per-detection confidences were not
         recorded (an older results file), because a stored count is the only
         evidence there is and dropping it would turn "unmeasured" into "clean".
+
+        ``budget`` re-decides whether the calibrated advice is deployable; see
+        :meth:`deployed_floor`.
         """
         if floors is not None and label in floors:
             floor: float | None = floors[label]
         else:
-            floor = self.deployed_floor(label)
+            floor = self.deployed_floor(label, budget)
         confs = self.confidences.get(label)
         if floor is None or not confs:
             return self.detections_for(label)
@@ -261,20 +282,31 @@ class BackgroundMetrics:
             if self.detections_for(label) - self.detections_above_floor(label, floors) > 0
         }
 
-    def recommended_min_confidence(self) -> dict[str, float]:
+    def recommended_min_confidence(self, budget: float | None = None) -> dict[str, float]:
         """Per-class threshold for the classes that fire on background.
 
         Only thresholds the calibration cleared are returned: a recommendation
         that costs more golden recall than ``recall_budget`` is not a threshold,
         it is a training problem, and the deploy snippet must not suggest it.
+
+        ``budget`` re-decides deployability from the stored ``recall_cost`` so a
+        policy change applies without re-benchmarking; ``None`` uses the stored
+        verdict.
         """
-        return {
-            label: advice.recommended_min_confidence
-            for label, advice in self.thresholds.items()
-            if advice.recommended_min_confidence is not None
-            and advice.within_budget
-            and self.per_class.get(label, 0) > 0
-        }
+        out: dict[str, float] = {}
+        for label, advice in self.thresholds.items():
+            if advice.recommended_min_confidence is None:
+                continue
+            if self.per_class.get(label, 0) <= 0:
+                continue
+            within = (
+                advice.within_budget
+                if budget is None
+                else advice.recall_cost <= budget + 1e-9
+            )
+            if within:
+                out[label] = advice.recommended_min_confidence
+        return out
 
     def to_dict(self, floors: dict[str, float] | None = None) -> dict[str, Any]:
         at_point = self.fp_per_image_at(floors)

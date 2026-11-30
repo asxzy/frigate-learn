@@ -1005,7 +1005,12 @@ def gate(ctx: click.Context, results_path: str | None, baseline: str) -> None:
     from .evaluation.benchmark import results_from_json
     from .evaluation.degenerate import current_probe_set_id
     from .evaluation.gate import evaluate_gate, record_deployment
-    from .run import _load_background, _load_degenerate
+    from .run import (
+        _load_background,
+        _load_degenerate,
+        inherited_background,
+        inherited_degenerate,
+    )
 
     config = _load_config(ctx)
     database = _db(config)
@@ -1028,6 +1033,9 @@ def gate(ctx: click.Context, results_path: str | None, baseline: str) -> None:
             degenerate=degenerate,
             expected_probe_set=probe_set,
             class_floors=config.hailo.class_min_confidence,
+            inherited_background=inherited_background(config, r.name),
+            inherited_degenerate=inherited_degenerate(config, r.name),
+            recall_budget=config.evaluation.background_recall_budget,
         )
         record_deployment(
             config, database, r, res, version=r.version,

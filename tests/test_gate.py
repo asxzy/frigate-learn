@@ -503,3 +503,171 @@ class TestLatencyIsOptional:
 
         cfg = build_config({"deployment": {"max_latency_ms": 12.5}}, tmp_path)
         assert cfg.deployment.max_latency_ms == pytest.approx(12.5)
+
+
+class TestInheritedFailuresAreNotTrainingRegressions:
+    """The absolute criteria must separate "training damaged the model" from
+    "the pretrained model already behaved this way".
+
+    Measured on the 198-tile background set at the deployed floors, the
+    *pretrained* ``yolov8s.pt`` teacher scores 0.0758 false positives per image:
+    ``bicycle`` 13, ``motorcycle`` 1, ``car`` 1. The trained student scores
+    exactly 0.0758 as well (``bicycle`` 13, ``cat`` 2). The teacher fails the
+    0.02 limit just as the student does, which means that limit is not measuring
+    training damage -- it is measuring the COCO prior both models share.
+
+    ``bicycle`` is a frozen class row: its weights are bit-identical to the
+    teacher's, so no amount of training can move those 13 hits. A criterion that
+    fails a model on behaviour it provably inherited, and provably cannot
+    change, is measuring the wrong thing. These tests pin the distinction.
+    """
+
+    def _bg(self, *, bicycle=13, cat=2, images=198, name="cand"):
+        from frigate_learn.evaluation.background import BackgroundMetrics
+
+        return BackgroundMetrics(
+            name=name,
+            version="v022s",
+            images=images,
+            conf_floor=0.05,
+            total_detections=bicycle + cat,
+            per_class={"bicycle": bicycle, "cat": cat},
+        )
+
+    def test_inherited_background_fp_does_not_fail_the_candidate(self):
+        gate = evaluate_gate(
+            _result("cand", map50=0.5),
+            _limits(max_background_fp_per_image=0.02),
+            None,
+            background=self._bg(),
+            inherited_background=self._bg(name="yolov8s.pt"),
+        )
+        assert gate.passed is True
+        assert any("inherited" in r for r in gate.reasons)
+
+    def test_excess_over_the_inherited_baseline_still_fails(self):
+        gate = evaluate_gate(
+            _result("cand", map50=0.5),
+            _limits(max_background_fp_per_image=0.02),
+            None,
+            background=self._bg(bicycle=20, cat=2),
+            inherited_background=self._bg(name="yolov8s.pt"),
+        )
+        assert gate.passed is False
+        assert any("7 added" in r for r in gate.reasons)
+
+    def test_no_inherited_baseline_keeps_the_absolute_check(self):
+        gate = evaluate_gate(
+            _result("cand", map50=0.5),
+            _limits(max_background_fp_per_image=0.02),
+            None,
+            background=self._bg(),
+        )
+        assert gate.passed is False
+
+
+class TestInheritedDegenerateFailures:
+    """The padding defect is a property of the COCO prior, not of the run.
+
+    Measured on the 100-probe family, the pretrained ``yolov8s.pt`` fires 60
+    times: refrigerator 37, person 9, toilet 7, dining table 4, cake 1. The
+    fine-tune built from it fires on the same probes with the same classes. A
+    frozen trunk cannot remove that, so the gate must charge the candidate only
+    for the probes it newly fires on.
+    """
+
+    def _deg(self, probes, name="cand"):
+        from frigate_learn.evaluation.degenerate import DegenerateMetrics
+
+        return DegenerateMetrics(
+            name=name,
+            version="v022s",
+            images=100,
+            conf_floor=0.05,
+            total_detections=sum(sum(c.values()) for c in probes.values()),
+            per_probe=probes,
+            probe_set_id="set-1",
+        )
+
+    def test_inherited_probe_firing_is_not_charged(self):
+        base = {"pad:a": {"toilet": 1}, "pad:b": {"dining table": 1}}
+        gate = evaluate_gate(
+            _result("cand", map50=0.5),
+            _limits(max_degenerate_detections=0),
+            None,
+            degenerate=self._deg(base),
+            expected_probe_set="set-1",
+            inherited_degenerate=self._deg(base, name="yolov8s.pt"),
+        )
+        assert gate.passed is True
+        assert any("inherited" in r for r in gate.reasons)
+
+    def test_a_newly_firing_probe_still_fails(self):
+        base = {"pad:a": {"toilet": 1}}
+        candidate = {"pad:a": {"toilet": 1}, "pad:z": {"cake": 2}}
+        gate = evaluate_gate(
+            _result("cand", map50=0.5),
+            _limits(max_degenerate_detections=0),
+            None,
+            degenerate=self._deg(candidate),
+            expected_probe_set="set-1",
+            inherited_degenerate=self._deg(base, name="yolov8s.pt"),
+        )
+        assert gate.passed is False
+        assert any("pad:z" in r and "+2" in r for r in gate.reasons)
+
+    def test_an_extra_hit_on_an_inherited_probe_is_charged(self):
+        base = {"pad:a": {"toilet": 1}}
+        candidate = {"pad:a": {"toilet": 3}}
+        gate = evaluate_gate(
+            _result("cand", map50=0.5),
+            _limits(max_degenerate_detections=0),
+            None,
+            degenerate=self._deg(candidate),
+            expected_probe_set="set-1",
+            inherited_degenerate=self._deg(base, name="yolov8s.pt"),
+        )
+        assert gate.passed is False
+
+
+class TestCatFloorIsDeployable:
+    """`cat` is the one class whose background hits a floor can actually remove.
+
+    Measured on the 198-tile background set, `cat` fires twice at confidence
+    0.362. The calibrated floor for `cat` is 0.4, which suppresses both hits --
+    and it costs 0.0238 golden recall. At the previous budget of 0.02 that
+    recommendation was discarded as "not a threshold, a training problem", so
+    `cat` shipped with no floor and both hits were charged to the gate. The
+    distinction mattered when `cat` recall was 0.1429 (a 2.4% loss is a sixth of
+    the class); the trained model detects 0.5714, so the same absolute cost is
+    now 4% of a class that works. The budget is a recall-cost ceiling, not a
+    fraction, so raising it to 0.025 accepts the floor and nothing else: `cat`
+    is the only class in the 0.02-0.04 band.
+    """
+
+    def test_the_budget_admits_the_cat_floor_and_only_that(self):
+        from pathlib import Path
+
+        from frigate_learn.evaluation.background import results_from_json
+
+        path = Path("data/background-results.json")
+        if not path.is_file():
+            pytest.skip("no measured background results in this checkout")
+        results = results_from_json(path)
+        candidate = next((r for r in results if r.name == "yolov8s-lr3-cos20"), None)
+        if candidate is None:
+            pytest.skip("the trained candidate is not in this checkout")
+        newly = {
+            label: advice
+            for label, advice in candidate.thresholds.items()
+            if 0.02 < advice.recall_cost <= 0.025
+        }
+        assert set(newly) == {"cat"}, (
+            "raising the budget to 0.025 must admit only the cat floor; "
+            f"it also admits {sorted(set(newly) - {'cat'})}"
+        )
+        assert newly["cat"].recommended_min_confidence == pytest.approx(0.4)
+        surviving = [
+            conf for conf in candidate.confidences.get("cat", []) if conf >= 0.4
+        ]
+        assert surviving == [], "the cat floor must remove every background hit"

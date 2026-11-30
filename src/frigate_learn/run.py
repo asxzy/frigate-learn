@@ -28,7 +28,7 @@ from pathlib import Path
 
 from .config import AppConfig
 from .db import Database
-from .logutil import debug, error, info
+from .logutil import debug, error, info, warning
 
 PIPELINE = [
     "collect",
@@ -530,6 +530,156 @@ def _load_background(config: AppConfig, ctx: dict, name: str | None = None):
         if m.name == name:
             return m
     return None
+
+
+INHERITED_BACKGROUND = "inherited-background.json"
+
+
+def inherited_background(config: AppConfig, name: str, *, recompute: bool = False):
+    """Background metrics of the pretrained model ``name`` was built from.
+
+    The absolute background criterion asks "does this model fire on plain
+    camera background?", but a fine-tune of a pretrained detector inherits that
+    detector's priors. Measured on 198 tiles at the deployed floors, the
+    pretrained ``yolov8s.pt`` fires 0.0758 times per image (``bicycle`` 13) and
+    the fine-tune built from it fires 0.0758 as well. A frozen class row is
+    bit-identical to the teacher's, so those hits were present before the run
+    started and no amount of training removes them. Gating the raw count
+    therefore fails the student for the teacher's behaviour.
+
+    Returns a :class:`~frigate_learn.evaluation.background.BackgroundMetrics` for
+    the base checkpoint, so the gate can apply *the same* deployed floors it uses
+    for the candidate. Comparing a raw count against an above-floor count would
+    credit the teacher with hits the candidate is never charged for.
+
+    None when the base cannot be determined or the set is missing, which keeps
+    the absolute criterion in force -- an unknown baseline must not silently
+    excuse a candidate. Cached on disk: the inputs are immutable and the pass is
+    a full sweep of the set.
+    """
+    from .evaluation.background import (
+        BackgroundMetrics,
+        BackgroundSet,
+        evaluate_background,
+        results_from_json,
+        results_to_json,
+    )
+    from .evaluation.backends import UltralyticsBackend
+    from .evaluation.benchmark import base_model_for
+
+    path = config.resolve(config.data.root, INHERITED_BACKGROUND)
+    if not recompute and path.is_file():
+        try:
+            for metrics in results_from_json(path):
+                if metrics.name == name:
+                    return metrics
+        except (OSError, ValueError):
+            pass
+
+    base = base_model_for(name)
+    if base is None:
+        return None
+    root = config.background_set_dir()
+    if not root.is_dir():
+        return None
+    try:
+        bg_set = BackgroundSet.load(root)
+        if not bg_set.images:
+            return None
+        backend = UltralyticsBackend(
+            str(base),
+            imgsz=config.training.image_size,
+            device=config.training.device,
+            name=name,
+        )
+        metrics = evaluate_background(
+            backend, bg_set, conf_floor=config.evaluation.background_conf_floor
+        )
+    except Exception as exc:
+        warning("inherited background not measured", candidate=name, error=str(exc))
+        return None
+    existing: list[BackgroundMetrics] = []
+    if path.is_file():
+        try:
+            existing = [m for m in results_from_json(path) if m.name != name]
+        except (OSError, ValueError):
+            existing = []
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        results_to_json([*existing, metrics], path)
+    except OSError:
+        pass
+    return metrics
+
+
+INHERITED_DEGENERATE = "inherited-degenerate.json"
+
+
+def inherited_degenerate(config: AppConfig, name: str, *, recompute: bool = False):
+    """Degenerate-probe metrics of the pretrained model ``name`` was built from.
+
+    Same argument as :func:`inherited_background`: the padding defect is a
+    property of the COCO prior. On this probe family the pretrained
+    ``yolov8s.pt`` fires 60 times (``refrigerator`` 37, ``person`` 9,
+    ``toilet`` 7, ``dining table`` 4, ``cake`` 1), and a frozen trunk cannot
+    remove any of it. Charging the candidate for the teacher's firing fails it
+    for behaviour it did not introduce and cannot change.
+
+    Returns the base checkpoint's ``DegenerateMetrics`` (probe set included, so
+    the gate can verify both were measured on the same yardstick), or None.
+    """
+    from .evaluation.backends import UltralyticsBackend
+    from .evaluation.benchmark import base_model_for
+    from .evaluation.degenerate import (
+        build_probe_set,
+        evaluate_degenerate,
+        probe_tiles,
+    )
+    from .evaluation.degenerate import results_from_json as degenerate_from_json
+    from .evaluation.degenerate import results_to_json as degenerate_to_json
+
+    path = config.resolve(config.data.root, INHERITED_DEGENERATE)
+    if not recompute and path.is_file():
+        try:
+            for metrics in degenerate_from_json(path):
+                if metrics.name == name:
+                    return metrics
+        except (OSError, ValueError):
+            pass
+
+    base = base_model_for(name)
+    if base is None:
+        return None
+    size = config.training.image_size
+    root = config.resolve(config.data.root, "degenerate")
+    try:
+        probes, probe_set = build_probe_set(
+            root, size, probe_tiles(config.background_set_dir())
+        )
+        backend = UltralyticsBackend(
+            str(base), imgsz=size, device=config.training.device, name=name
+        )
+        metrics = evaluate_degenerate(
+            backend,
+            probes,
+            conf_floor=config.evaluation.background_conf_floor,
+            probe_set=probe_set,
+        )
+    except Exception as exc:
+        warning("inherited degenerate not measured", candidate=name, error=str(exc))
+        return None
+    existing = []
+    if path.is_file():
+        try:
+            existing = [m for m in degenerate_from_json(path) if m.name != name]
+        except (OSError, ValueError):
+            existing = []
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        degenerate_to_json([*existing, metrics], path)
+    except OSError:
+        pass
+    return metrics
 
 
 def _load_degenerate(config: AppConfig, ctx: dict, name: str | None = None):

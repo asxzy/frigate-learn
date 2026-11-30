@@ -290,10 +290,14 @@ background*, not *threshold harder*.
 
 `deployment.max_background_fp_per_image` and `deployment.background_fp_by_class`
 are absolute limits, checked with or without a baseline; a missing measurement
-fails with `background set not measured` rather than passing silently. The
-deploy step writes the calibrated per-class floors into the model manifest and
-renders them as commented `objects:`/`min_score` entries in
-`frigate-detector.yml` (frigate-learn never edits Frigate's config).
+fails with `background set not measured` rather than passing silently. A
+fine-tune inherits its base checkpoint's priors, and a frozen trunk cannot shed
+them — the pretrained `yolov8s.pt` scores 0.0758 background FP/image on its own
+— so both absolute criteria are charged against the **pretrained base** of the
+candidate and count only what the run added (KI-038). The deploy step writes the
+calibrated per-class floors into the model manifest and renders them as
+commented `objects:`/`min_score` entries in `frigate-detector.yml`
+(frigate-learn never edits Frigate's config).
 
 Jitter matters here too: `training.augment` is forwarded to ultralytics
 (`cutmix`, `scale`, `translate`, …) so a handful of tiles from fixed cameras
