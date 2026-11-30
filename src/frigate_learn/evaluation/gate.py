@@ -90,6 +90,7 @@ def _check_background(
     *,
     floors: dict[str, float] | None = None,
     inherited: "BackgroundMetrics | None" = None,
+    default_floor: float = 0.0,
 ) -> list[tuple[bool, str]]:
     """Absolute background-FP criteria, independent of any baseline.
 
@@ -135,6 +136,10 @@ def _check_background(
             )
         ]
     out: list[tuple[bool, str]] = []
+    measured_labels = set(background.per_class) | set(background.confidences)
+    if inherited is not None:
+        measured_labels |= set(inherited.per_class) | set(inherited.confidences)
+    floors = _floors_for_labels(floors, measured_labels, default_floor)
     at_operating_point = background.fp_per_image_at(floors)
     suppressed = background.suppressed_by_floor(floors)
     if wanted_image is not None:
@@ -219,6 +224,7 @@ def _deployed_floors(
     overrides: dict[str, float] | None = None,
     *,
     budget: float | None = None,
+    default_floor: float = 0.0,
 ) -> dict[str, float]:
     """Per-class floors the model actually ships with.
 
@@ -229,13 +235,45 @@ def _deployed_floors(
     operator pinned by hand -- here ``person``, which the calibration dropped for
     costing more golden recall than the budget while config still deploys it at
     0.65. The gate would then judge ``person`` at the measurement floor.
+
+    ``default_floor`` is Frigate's own ``objects.filters.<label>.min_score``,
+    which applies to every class the operator did not pin. It is a *lower
+    bound*, not a fallback: Frigate drops anything below it before the tracker,
+    so neither a calibrated recommendation nor an operator override can go
+    under it. A calibration that says ``oven: 0.1`` does not make 0.1 the
+    operating point -- it leaves the class at Frigate's 0.5.
+
+    Treating an unconfigured class as floor 0.0 charged candidates for
+    detections the camera never sees: on the 198-tile background set yolo11l
+    fires ``oven`` 105 times at the 0.05 measurement floor but once above 0.5,
+    and its single degenerate ``fire hydrant`` sits at 0.0536.
     """
     floors: dict[str, float] = {}
     if background is not None:
         floors.update(background.recommended_min_confidence(budget))
     if overrides:
         floors.update(overrides)
+    if default_floor > 0.0:
+        floors = {
+            label: max(value, default_floor) for label, value in floors.items()
+        }
     return floors
+
+
+def _floors_for_labels(
+    floors: dict[str, float] | None,
+    labels: set[str] | list[str],
+    default_floor: float,
+) -> dict[str, float]:
+    """Every measured class's floor, with Frigate's default filling the gaps.
+
+    ``_deployed_floors`` only carries classes someone named. A class nobody
+    named still has a floor -- Frigate's ``min_score`` -- and ``detections_above_floor``
+    treats a missing key as "no floor, keep everything", which is the opposite
+    of what the camera does.
+    """
+    explicit = dict(floors or {})
+    return {label: max(explicit.get(label, 0.0), default_floor) for label in labels}
 
 
 def _check_class_retention(
@@ -333,6 +371,7 @@ def _check_degenerate(
     expected_probe_set: str = "",
     floors: dict[str, float] | None = None,
     inherited: "DegenerateMetrics | None" = None,
+    default_floor: float = 0.0,
 ) -> list[tuple[bool, str]]:
     """Absolute degenerate-input criteria, independent of any baseline.
 
@@ -385,7 +424,10 @@ def _check_degenerate(
             )
         )
         return out
-    applied = dict(floors or {})
+    measured_labels = set(degenerate.per_class)
+    if inherited is not None:
+        measured_labels |= set(inherited.per_class)
+    applied = _floors_for_labels(floors, measured_labels, default_floor)
     surviving = degenerate.surviving_probes(applied)
     total = sum(sum(counts.values()) for counts in surviving.values())
     suppressed = degenerate.total_detections - total
@@ -471,6 +513,7 @@ def evaluate_gate(
     inherited_background: "BackgroundMetrics | None" = None,
     inherited_degenerate: "DegenerateMetrics | None" = None,
     recall_budget: float | None = None,
+    default_floor: float = 0.0,
 ) -> GateResult:
     reasons: list[str] = []
     ok = True
@@ -508,8 +551,11 @@ def evaluate_gate(
     for passed, reason in _check_background(
         background,
         limits,
-        floors=_deployed_floors(background, class_floors, budget=recall_budget),
+        floors=_deployed_floors(
+            background, class_floors, budget=recall_budget, default_floor=default_floor
+        ),
         inherited=inherited_background,
+        default_floor=default_floor,
     ):
         reasons.append(reason)
         if not passed:
@@ -519,8 +565,11 @@ def evaluate_gate(
         degenerate,
         limits,
         expected_probe_set=expected_probe_set,
-        floors=_deployed_floors(background, class_floors, budget=recall_budget),
+        floors=_deployed_floors(
+            background, class_floors, budget=recall_budget, default_floor=default_floor
+        ),
         inherited=inherited_degenerate,
+        default_floor=default_floor,
     ):
         reasons.append(reason)
         if not passed:

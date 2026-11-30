@@ -671,3 +671,117 @@ class TestCatFloorIsDeployable:
             conf for conf in candidate.confidences.get("cat", []) if conf >= 0.4
         ]
         assert surviving == [], "the cat floor must remove every background hit"
+
+
+class TestFrigateDefaultFloor:
+    """Frigate applies ``min_score: 0.5`` to every class the operator did not pin.
+
+    Read back from ``GET /api/config`` on the live 0.18 box: ``objects.filters``
+    sets ``person: 0.65`` and nothing else, so every other tracked label runs on
+    Frigate's documented default ``min_score: 0.5`` (object_filters docs,
+    "minimum score for the object to initiate tracking"). Anything below it is
+    dropped before the tracker.
+
+    The gate modelled every unconfigured class at floor 0.0, so it charged
+    candidates for detections that cannot reach the camera. Measured on the
+    198-tile background set, yolo11l fires ``oven`` 105 times at a 0.05
+    measurement floor but once above 0.5; on the 100 degenerate probes its
+    single ``fire hydrant`` sits at 0.0536 and never survives 0.5.
+
+    A calibrated recommendation may only *raise* that floor. It cannot lower it:
+    a ``min_score`` of 0.1 is not a deployment, it is a disabled gate, and
+    Frigate still drops the detection at 0.5 before the tracker sees it.
+    """
+
+    def test_the_default_floor_is_applied_to_unconfigured_classes(self):
+        from frigate_learn.evaluation.gate import _deployed_floors
+
+        assert _deployed_floors(None) == {}
+        assert _deployed_floors(None, None, default_floor=0.5) == {}
+        floors = _deployed_floors(None, {"person": 0.65}, default_floor=0.5)
+        assert floors["person"] == pytest.approx(0.65)
+
+    def test_a_calibrated_floor_below_the_default_is_not_applied(self):
+        from frigate_learn.evaluation.background import (
+            BackgroundMetrics,
+            ThresholdAdvice,
+        )
+        from frigate_learn.evaluation.gate import _deployed_floors
+
+        bg = BackgroundMetrics(
+            name="c",
+            version="v",
+            images=100,
+            conf_floor=0.05,
+            total_detections=5,
+            per_class={"oven": 5},
+            confidences={"oven": [0.06, 0.07, 0.08, 0.09, 0.1]},
+            thresholds={
+                "oven": ThresholdAdvice(
+                    label="oven",
+                    recommended_min_confidence=0.1,
+                    background_false_positives=5,
+                    golden_recall_at_floor=None,
+                    golden_recall_at_threshold=None,
+                    recall_cost=0.0,
+                    within_budget=True,
+                )
+            },
+        )
+        floors = _deployed_floors(bg, None, default_floor=0.5)
+        assert floors.get("oven", 0.5) == pytest.approx(0.5)
+
+    def test_an_operator_override_below_the_default_still_cannot_lower_it(self):
+        from frigate_learn.evaluation.gate import _deployed_floors
+
+        floors = _deployed_floors(None, {"bowl": 0.1}, default_floor=0.5)
+        assert floors["bowl"] == pytest.approx(0.5)
+
+    def test_a_sub_default_detection_is_not_charged_to_the_candidate(self):
+        from frigate_learn.evaluation.background import BackgroundMetrics
+
+        bg = BackgroundMetrics(
+            name="cand",
+            version="v022s",
+            images=198,
+            conf_floor=0.05,
+            total_detections=105,
+            per_class={"oven": 105},
+            confidences={"oven": [0.0536] + [0.06] * 104},
+        )
+        gate = evaluate_gate(
+            _result("cand", map50=0.5),
+            _limits(max_background_fp_per_image=0.02),
+            None,
+            background=bg,
+            default_floor=0.5,
+        )
+        assert gate.passed is True
+
+
+class TestAnyTrainedRunCanBeBenchmarked:
+    """A run that is not the newest must still be scoreable.
+
+    ``weights_for`` only resolved the *latest* trained run, so
+    ``benchmark --candidate yolov8s-lr3-cos20`` failed with "unknown candidate"
+    as soon as a newer run existed. That makes the comparison the gate is built
+    on impossible to run: the deployment baseline cannot be re-scored once a
+    newer checkpoint lands, so every later candidate is judged against numbers
+    nobody can reproduce.
+    """
+
+    def test_a_superseded_run_resolves_to_its_own_weights(self, tmp_path, monkeypatch):
+        from types import SimpleNamespace
+
+        from frigate_learn.evaluation.benchmark import weights_for
+
+        older = tmp_path / "training" / "yolov8s-old"
+        newer = tmp_path / "training" / "yolo11l-new"
+        for run in (older, newer):
+            (run / "weights").mkdir(parents=True)
+            (run / "weights" / "best.pt").write_bytes(b"x")
+        config = SimpleNamespace(
+            data=SimpleNamespace(root=str(tmp_path)), resolve=lambda root, *p: tmp_path.joinpath(*p)
+        )
+        resolved = weights_for("yolov8s-old", config)
+        assert resolved == older / "weights" / "best.pt"

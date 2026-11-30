@@ -242,14 +242,20 @@ def weights_for(name: str, config) -> Path:
     try:
         return Path(resolve_candidate(name).weights)
     except KeyError:
-        trained = latest_trained_run(config)
-        if trained is not None and trained[0] == name:
-            return trained[1]
-        available = trained[0] if trained else None
-        raise KeyError(
-            f"unknown candidate {name!r}"
-            + (f"; latest trained run is {available!r}" if available else "")
-        ) from None
+        pass
+    trained = latest_trained_run(config)
+    if trained is not None and trained[0] == name:
+        return trained[1]
+    trained_root = config.resolve(config.data.root, "training")
+    if trained_root.is_dir():
+        weights = trained_root / name / "weights" / "best.pt"
+        if weights.is_file():
+            return weights
+    available = trained[0] if trained else None
+    raise KeyError(
+        f"unknown candidate {name!r}"
+        + (f"; latest trained run is {available!r}" if available else "")
+    ) from None
 
 
 # --- Pareto frontier -------------------------------------------------------

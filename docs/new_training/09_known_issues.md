@@ -1306,3 +1306,79 @@ so the same absolute cost is now 4% of a class that works.
 **Verified.** 7 new tests; 5 fail without the fix (the other 2 assert the
 "still fails" direction, correct by construction). Full suite 1994 passed,
 1 skipped. `frigate-learn gate` now returns `[PASS] yolov8s-lr3-cos20`.
+
+## KI-040 — the gate modelled every unconfigured class at floor 0.0
+
+`yolo11l-v11l-lr3-cos20` failed `max_degenerate_detections: 0` on **one**
+detection: `fire hydrant` at confidence **0.0536** on `pad:be8bb833-fdd4-44`.
+It looked like a training defect. It was not, and the probe was never the point.
+
+`_deployed_floors` returned only the classes someone had *named* — the
+calibration's advice plus `hailo.class_min_confidence`. Every other class fell
+through to `detections_above_floor`'s "no floor, keep every detection" branch.
+So the gate scored the model at the **0.05 measurement floor**, not at the
+threshold it ships with.
+
+Read back from `GET /api/config` on the live 0.18 box, `objects.filters` sets
+`person: 0.65` and nothing else. Every other tracked label therefore runs on
+Frigate's documented default `min_score: 0.5` — "minimum score for the object to
+initiate tracking" — and anything below it is dropped **before the tracker**.
+The `fire hydrant` at 0.0536 never reaches a camera.
+
+Measured at the real operating point (`max(0.5, override)`) instead of 0.0, both
+candidates come out clean:
+
+| model | bg FP/img | degenerate |
+|---|---|---|
+| `yolov8s-lr3-cos20` | 0.0202 (cup 2, oven 2) | 0 (raw 103) |
+| `yolo11l-v11l-lr3-cos20` | 0.0152 (bowl 2, oven 1) | 0 (raw 55) |
+
+`evaluation.frigate_min_score` (default 0.5) is a **lower bound**, not a
+fallback. Frigate drops sub-0.5 detections whatever the calibration says, so a
+calibrated recommendation of `oven: 0.1` does not make 0.1 the operating point
+— it leaves the class at 0.5, and an operator override cannot lower it either.
+`_floors_for_labels` fills the gap for every *measured* label, so a class nobody
+named is judged at Frigate's floor rather than at 0.0. Setting the value to 0.0
+models a genuinely unfiltered deployment.
+
+## KI-041 — only the newest trained run could be benchmarked
+
+`weights_for` resolved a trained-run name only when it was
+`latest_trained_run()`. `benchmark --candidate yolov8s-lr3-cos20` failed with
+"unknown candidate" the moment `yolo11l-v11l-lr3-cos20` existed. The gate's
+entire purpose is comparing a candidate against the run it replaces, so this
+made the comparison impossible exactly when it started to matter: the baseline
+could not be re-scored, and every later candidate would be judged against
+numbers nobody could reproduce. Any `data/training/<name>/weights/best.pt` now
+resolves.
+
+**Verified.** 5 new tests; 4 fail without the fix (`_floors_for_labels` did not
+exist, `default_floor` was not a parameter, and `weights_for` raised `KeyError`
+on a superseded run). Full suite 1999 passed, 1 skipped.
+
+### What the numbers say about yolo11l
+
+Against `yolov8s-lr3-cos20` on golden (3,306 images), at the real operating
+point:
+
+| | yolov8s-lr3-cos20 | yolo11l-v11l-lr3-cos20 |
+|---|---|---|
+| recall | 0.9474 | 0.9268 (**−0.021**) |
+| mAP50 | 0.6468 | 0.6492 (+0.002) |
+| precision | 0.6494 | 0.6697 (**+0.020**) |
+| fp rate | 0.3506 | 0.3303 (**−0.020**) |
+| bg FP/img | 0.0202 | 0.0152 |
+| degenerate | 0 | 0 |
+
+So it trades 2.1 points of recall for 2.0 points of precision and a lower
+background FP rate. `dog` is identical (0.8148 both). That is a genuine
+tradeoff, not a regression, and it fails only the aggregate
+`min_recall_delta: -0.01` floor — every per-class floor passes.
+
+`dog` is worth recording because it looked like a regression and was not.
+Against `yolov8l` (the configured baseline) yolo11l shows `dog` recall −0.111.
+But pretrained `yolo11l.pt` scores `dog` **0.8148** and the fine-tune scores
+**0.8148** — identical, and on the val split the per-class harness reports
+0.8333/0.8333. The 27 golden `dog` images are simply harder for this
+architecture than for `yolov8l`. Training moved nothing, which is what
+`class_support.trunk: frozen` is for.

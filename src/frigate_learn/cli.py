@@ -1036,6 +1036,7 @@ def gate(ctx: click.Context, results_path: str | None, baseline: str) -> None:
             inherited_background=inherited_background(config, r.name),
             inherited_degenerate=inherited_degenerate(config, r.name),
             recall_budget=config.evaluation.background_recall_budget,
+            default_floor=config.evaluation.frigate_min_score,
         )
         record_deployment(
             config, database, r, res, version=r.version,

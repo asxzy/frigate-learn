@@ -290,7 +290,12 @@ background*, not *threshold harder*.
 
 `deployment.max_background_fp_per_image` and `deployment.background_fp_by_class`
 are absolute limits, checked with or without a baseline; a missing measurement
-fails with `background set not measured` rather than passing silently. A
+fails with `background set not measured` rather than passing silently. They are
+scored at the operating point the model ships with: `evaluation.frigate_min_score`
+(default 0.5, Frigate's own `objects.filters.*.min_score`) is a lower bound on
+every per-class floor, because Frigate drops anything below it before the
+tracker. Modelling an unconfigured class at 0.0 charges candidates for
+detections no camera ever sees (KI-040). A
 fine-tune inherits its base checkpoint's priors, and a frozen trunk cannot shed
 them — the pretrained `yolov8s.pt` scores 0.0758 background FP/image on its own
 — so both absolute criteria are charged against the **pretrained base** of the

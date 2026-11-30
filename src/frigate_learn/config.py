@@ -249,6 +249,12 @@ class EvaluationSettings:
     background_conf_floor: float = 0.05
     # recall the recommended per-class min_confidence may cost on golden
     background_recall_budget: float = 0.02
+    # Frigate's ``objects.filters.<label>.min_score`` for every class the
+    # operator did not pin (0.5 is Frigate's documented default). It is a lower
+    # bound on the deployed floor: a calibrated recommendation below it does not
+    # move the operating point, because Frigate drops those detections before
+    # the tracker. Set 0.0 to model a deployment that truly runs unfiltered.
+    frigate_min_score: float = 0.5
 
 
 @dataclass
@@ -922,6 +928,9 @@ def build_config(raw: dict[str, Any], base_dir: Path) -> AppConfig:
     )
     cfg.evaluation.background_recall_budget = float(
         _pop(ev, "background_recall_budget", cfg.evaluation.background_recall_budget)
+    )
+    cfg.evaluation.frigate_min_score = float(
+        _pop(ev, "frigate_min_score", cfg.evaluation.frigate_min_score)
     )
 
     dep = _section(raw, "deployment")
