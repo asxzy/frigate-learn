@@ -112,7 +112,7 @@ class TestAnchorMismatch:
         student = make_preds()
         teacher = make_preds()
         teacher["feats"] = [torch.zeros(2, 8, 4, 4)]
-        with pytest.raises(DistillationShapeError, match="feature maps"):
+        with pytest.raises(DistillationShapeError, match="feature grid"):
             loss.compute(student, teacher)
 
     def test_missing_teacher_raises(self):
@@ -401,3 +401,67 @@ class TestKlFormulation:
             * temperature**2
         )
         assert float(components["kd_cls"]) == pytest.approx(float(expected), rel=1e-5)
+
+
+class TestCrossArchitectureTeacher:
+    """A wider or narrower teacher still shares the anchor grid.
+
+    The check rejected any teacher whose feature *channels* differed, but the
+    channels are never used: ``feats`` exist only so ``make_anchors`` can read
+    their spatial dims, and both models produce the same stride pyramid at the
+    same ``imgsz``. Measured at imgsz 320: yolov8s (128/256/512 channels) and
+    yolov8l (256/512/512) both yield 2100 anchors at identical positions.
+
+    So the check was refusing a legitimate configuration -- distilling a
+    yolov8s teacher into a yolov8l student, the obvious way to carry the
+    original model's knowledge into a larger base -- and the error message
+    blamed a mismatch that does not affect the anchor grid.
+    """
+
+    def test_a_teacher_with_different_channel_widths_is_accepted(self):
+        loss = make_loss()
+        student = make_preds()
+        teacher = make_preds()
+        student["feats"] = [
+            torch.zeros(2, 256, 40, 40),
+            torch.zeros(2, 512, 20, 20),
+            torch.zeros(2, 512, 10, 10),
+        ]
+        teacher["feats"] = [
+            torch.zeros(2, 128, 40, 40),
+            torch.zeros(2, 256, 20, 20),
+            torch.zeros(2, 512, 10, 10),
+        ]
+        _, components = loss.compute(student, teacher)
+        assert "kd_cls" in components
+
+    def test_a_teacher_with_a_different_spatial_grid_is_still_refused(self):
+        """The grid is what matters; a real grid mismatch must not be tolerated."""
+        loss = make_loss()
+        student = make_preds()
+        teacher = make_preds()
+        student["feats"] = [
+            torch.zeros(2, 256, 40, 40),
+            torch.zeros(2, 512, 20, 20),
+            torch.zeros(2, 512, 10, 10),
+        ]
+        teacher["feats"] = [
+            torch.zeros(2, 128, 80, 80),
+            torch.zeros(2, 256, 40, 40),
+            torch.zeros(2, 512, 20, 20),
+        ]
+        with pytest.raises(DistillationShapeError, match="anchor grid"):
+            loss.compute(student, teacher)
+
+    def test_a_teacher_with_a_different_pyramid_depth_is_refused(self):
+        loss = make_loss()
+        student = make_preds()
+        teacher = make_preds()
+        student["feats"] = [
+            torch.zeros(2, 256, 40, 40),
+            torch.zeros(2, 512, 20, 20),
+            torch.zeros(2, 512, 10, 10),
+        ]
+        teacher["feats"] = [torch.zeros(2, 128, 40, 40)]
+        with pytest.raises(DistillationShapeError, match="anchor grid"):
+            loss.compute(student, teacher)

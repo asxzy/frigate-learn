@@ -151,10 +151,14 @@ def _check_anchor_match(student: dict[str, Any], teacher: dict[str, Any]) -> Non
         )
     s_feats = [tuple(feature.shape) for feature in student["feats"]]
     t_feats = [tuple(feature.shape) for feature in teacher["feats"]]
-    if s_feats != t_feats and (s_feats or t_feats):
+    s_grid = [(shape[-2], shape[-1]) for shape in s_feats]
+    t_grid = [(shape[-2], shape[-1]) for shape in t_feats]
+    if s_grid != t_grid:
         raise DistillationShapeError(
-            f"student feature maps {s_feats} differ from teacher {t_feats}; the "
-            f"anchor grid would not correspond anchor-for-anchor"
+            f"student feature grid {s_grid} differs from teacher {t_grid}; the "
+            f"anchor grid would not correspond anchor-for-anchor. Only the spatial "
+            f"dims matter: the channels are never read, because ``feats`` exist "
+            f"solely so ``make_anchors`` can recover the stride pyramid."
         )
 
 
