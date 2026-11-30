@@ -1170,3 +1170,32 @@ filter, so per-class and top-level numbers describe the same population.
 **Verified.** 3 new tests for the mask policy, 6 for the gate criterion, 2 for the
 filter; each revert-verified (fails without the fix). Full suite 1974 passed,
 1 skipped.
+
+## KI-036 — the dashboard could not show a run that was still training
+
+Watching the `yolov8l` run from the web dashboard showed no progress. Three
+independent defects, each enough on its own.
+
+**The list was sorted by name.** `training_index` sorted directories by
+`d.name` descending and the UI selects `runs[0]`. On the real tree (32 runs)
+that default was `yolov8s-v2s-kd`, best mAP50 **0.004** — a dead early
+experiment — while `yolov8l-large-lr3-cos20` (best 0.693) sat at the bottom.
+A name ordering cannot answer "which run is newest"; the index now sorts by
+`results.csv` mtime.
+
+**A live run was indistinguishable from a finished one.** The index never read
+`run.json`, which already records `status`. The webapp only tracks jobs in its
+own `jobs` table, and every long run here is launched from the CLI, so nothing
+downstream could know the run was in flight. Each entry now carries
+`status`/`active`/`epochs`, and the select marks the live run `· training`.
+
+**Nothing re-rendered the view.** `pollJobs` refreshed overview and audit every
+5s but never training, so the epochs on screen were frozen at whatever existed
+when the tab opened — indistinguishable from training having stalled. It now
+re-renders when the tracked run's epoch count changes, and only then, so the
+poll cannot reset the dropdown or the chart under the cursor.
+
+**Verified live, not just in tests.** With the run at 15 epochs the view read
+`Latest mAP50 0.678 / 15 epochs`; one epoch later, with no reload and no click,
+the same open tab read `16 epochs`. Two new tests fail without the fix; full
+suite 1979 passed, 1 skipped.
