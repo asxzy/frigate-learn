@@ -171,6 +171,10 @@ deployment:
   # name (in evaluation.candidates) treated as the incumbent the gate compares
   # candidates against. Gate PASS requires a candidate to stay within all deltas
   # of this model.
+  # enforce only the relative floors (recall/mAP50/FP-rate/per-class deltas) and
+  # skip the absolute background/degenerate checks. For a declared tradeoff
+  # between two models that both behave; every verdict names the skipped checks.
+  deltas_are_the_only_criterion: false
   baseline: "yolov8l"
   # Absolute background false-positive limits (counts, not deltas; they apply
   # with or without a baseline). null/{} disables the checks. A missing

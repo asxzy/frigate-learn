@@ -298,6 +298,15 @@ class DeploymentSettings:
     # because a class the golden set never measures cannot be regressed.
     max_class_recall_drop: float | None = None
     max_class_ap50_drop: float | None = None
+    # Which criteria a candidate is allowed to be judged by. ``"deltas"``
+    # enforces the relative floors above and skips the absolute ones; anything
+    # else (the default) enforces everything. It exists because "this model has
+    # a slightly lower recall" and "this model hallucinates on empty background"
+    # are not the same kind of failure, and a tradeoff between two models that
+    # both behave is a policy decision, whereas a background or degenerate
+    # detection is a defect. Switching on a recall tradeoff therefore has to say
+    # so explicitly instead of nulling every limit until the gate passes.
+    deltas_are_the_only_criterion: bool = False
     baseline: str = "yolov8l"        # candidate name treated as the deployment baseline
 
 
@@ -964,6 +973,9 @@ def build_config(raw: dict[str, Any], base_dir: Path) -> AppConfig:
     )
     cfg.deployment.max_class_ap50_drop = _as_optional_float(
         _pop(dep, "max_class_ap50_drop", None)
+    )
+    cfg.deployment.deltas_are_the_only_criterion = bool(
+        _pop(dep, "deltas_are_the_only_criterion", False)
     )
     cfg.deployment.baseline = str(_pop(dep, "baseline", cfg.deployment.baseline))
 

@@ -548,32 +548,43 @@ def evaluate_gate(
             )
             ok = False
 
-    for passed, reason in _check_background(
-        background,
-        limits,
-        floors=_deployed_floors(
-            background, class_floors, budget=recall_budget, default_floor=default_floor
-        ),
-        inherited=inherited_background,
-        default_floor=default_floor,
-    ):
-        reasons.append(reason)
-        if not passed:
-            ok = False
+    if limits.deltas_are_the_only_criterion:
+        reasons.append(
+            "background criterion not enforced (deployment.deltas_are_the_only_"
+            "criterion): the switch is a declared recall tradeoff, not a claim "
+            "that this model is quiet on background"
+        )
+        reasons.append(
+            "degenerate criterion not enforced (deployment.deltas_are_the_only_"
+            "criterion)"
+        )
+    else:
+        for passed, reason in _check_background(
+            background,
+            limits,
+            floors=_deployed_floors(
+                background, class_floors, budget=recall_budget, default_floor=default_floor
+            ),
+            inherited=inherited_background,
+            default_floor=default_floor,
+        ):
+            reasons.append(reason)
+            if not passed:
+                ok = False
 
-    for passed, reason in _check_degenerate(
-        degenerate,
-        limits,
-        expected_probe_set=expected_probe_set,
-        floors=_deployed_floors(
-            background, class_floors, budget=recall_budget, default_floor=default_floor
-        ),
-        inherited=inherited_degenerate,
-        default_floor=default_floor,
-    ):
-        reasons.append(reason)
-        if not passed:
-            ok = False
+        for passed, reason in _check_degenerate(
+            degenerate,
+            limits,
+            expected_probe_set=expected_probe_set,
+            floors=_deployed_floors(
+                background, class_floors, budget=recall_budget, default_floor=default_floor
+            ),
+            inherited=inherited_degenerate,
+            default_floor=default_floor,
+        ):
+            reasons.append(reason)
+            if not passed:
+                ok = False
 
     if baseline is None:
         reasons.append("no baseline: metric deltas skipped")
@@ -666,6 +677,69 @@ def record_deployment(
     return deployment_id
 
 
+def mark_deployed(db: Database, deployment_id: str) -> dict:
+    """Record that this deployment is the one running on the box.
+
+    A verdict is not a deployment. ``record_deployment`` stores what a candidate
+    scored; this records the operator's decision that it is now live, which is
+    the only way the ledger can later answer "which model is on the box, and
+    when did it get there".
+
+    Only a PASS can be marked: deploying a candidate the gate rejected would
+    make the ledger claim a deployment that the criteria forbid, and the reason
+    it failed would be lost. Exactly one deployment is live at a time -- every
+    other row is cleared, so a superseded model is not reported as current.
+    """
+    from ..models import Deployment as DeploymentModel
+
+    with db.session() as session:
+        row = session.get(DeploymentModel, deployment_id)
+        if row is None:
+            raise ValueError(f"no deployment {deployment_id!r} in the ledger")
+        if row.verdict != "PASS":
+            raise ValueError(
+                f"deployment {deployment_id!r} did not pass the gate "
+                f"(verdict {row.verdict}): refusing to record it as deployed"
+            )
+        session.query(DeploymentModel).filter(
+            DeploymentModel.id != deployment_id, DeploymentModel.deployed != 0
+        ).update({DeploymentModel.deployed: 0, DeploymentModel.deployed_at: None})
+        row.deployed = 1
+        row.deployed_at = utcnow()
+        session.commit()
+        payload = {
+            "id": row.id,
+            "model_name": row.model_name,
+            "version": row.version,
+            "deployed_at": row.deployed_at,
+        }
+    info("deployment marked live", model=payload["model_name"])
+    return payload
+
+
+def deployed_model(db: Database) -> dict | None:
+    """The deployment currently running, or None if nothing was ever marked."""
+    from ..models import Deployment as DeploymentModel
+
+    with db.session() as session:
+        row = (
+            session.query(DeploymentModel)
+            .filter(DeploymentModel.deployed != 0)
+            .order_by(DeploymentModel.deployed_at.desc())
+            .first()
+        )
+        if row is None:
+            return None
+        return {
+            "id": row.id,
+            "model_name": row.model_name,
+            "version": row.version,
+            "verdict": row.verdict,
+            "deployed_at": row.deployed_at,
+            "artifact_path": row.artifact_path,
+        }
+
+
 def latest_deployment(db: Database, model_name: str | None = None) -> dict | None:
     """Return the most recent deployment row (optional per model)."""
     from ..models import Deployment as DeploymentModel
@@ -696,8 +770,10 @@ def save_gate_results(results_path: Path, gate: GateResult) -> None:
 
 __all__ = [
     "GateResult",
+    "deployed_model",
     "evaluate_gate",
     "latest_deployment",
+    "mark_deployed",
     "record_deployment",
     "save_gate_results",
 ]

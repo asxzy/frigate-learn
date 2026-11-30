@@ -30,6 +30,12 @@ def _result(name, map50=0.5, recall=0.6, latency=5.0, fpr=0.05) -> CandidateResu
     )
 
 
+def _gate(passed: bool):
+    from frigate_learn.evaluation.gate import GateResult
+
+    return GateResult(passed=passed, candidate="cand", reasons=[])
+
+
 def _limits(**kw) -> DeploymentSettings:
     base = DeploymentSettings()
     for k, v in kw.items():
@@ -785,3 +791,129 @@ class TestAnyTrainedRunCanBeBenchmarked:
         )
         resolved = weights_for("yolov8s-old", config)
         assert resolved == older / "weights" / "best.pt"
+
+
+class TestRecordingWhatIsActuallyDeployed:
+    """The ledger must be able to say which model is on the box.
+
+    ``Deployment.deployed``/``deployed_at`` existed in the schema but every
+    writer hardcoded ``deployed=False``, so "what is deployed" was unanswerable
+    from the database. A ledger that records only gate verdicts cannot answer
+    the one question the operator asks months later.
+    """
+
+    def test_marking_a_deployment_sets_the_flag_and_timestamp(self, config, db):
+        from frigate_learn.evaluation.gate import mark_deployed
+
+        deployment_id = record_deployment(
+            config, db, _result("cand", map50=0.6), _gate(True), version="v022s"
+        )
+        assert latest_deployment(db)["deployed"] is False
+        mark_deployed(db, deployment_id)
+        latest = latest_deployment(db)
+        assert latest["deployed"] is True
+        assert latest["deployed_at"]
+
+    def test_marking_a_new_model_supersedes_the_previous_one(self, config, db):
+        from frigate_learn.evaluation.gate import mark_deployed
+
+        first = record_deployment(config, db, _result("old"), _gate(True), version="v1")
+        mark_deployed(db, first)
+        second = record_deployment(config, db, _result("new"), _gate(True), version="v2")
+        mark_deployed(db, second)
+        from frigate_learn.evaluation.gate import deployed_model
+
+        assert deployed_model(db)["model_name"] == "new"
+
+    def test_a_failed_gate_cannot_be_marked_deployed(self, config, db):
+        from frigate_learn.evaluation.gate import mark_deployed
+
+        deployment_id = record_deployment(
+            config, db, _result("cand"), _gate(False), version="v1"
+        )
+        with pytest.raises(ValueError, match="did not pass the gate"):
+            mark_deployed(db, deployment_id)
+
+    def test_an_unknown_id_is_rejected(self, db):
+        from frigate_learn.evaluation.gate import mark_deployed
+
+        with pytest.raises(ValueError, match="no deployment"):
+            mark_deployed(db, "does-not-exist")
+
+
+class TestDeltasOnlyModeSkipsOnlyTheAbsoluteChecks:
+    """A declared recall tradeoff must not also disable the defect checks.
+
+    Switching to a model with slightly lower recall is a policy decision.
+    Firing on empty background, or on a black padding probe, is a defect -- it
+    is not on the same axis and must not become negotiable just because the
+    recall floor was moved. This pins that the switch cannot become a
+    "null every limit until it passes" escape hatch.
+    """
+
+    def test_background_is_not_enforced_in_deltas_only_mode(self):
+        from frigate_learn.evaluation.background import BackgroundMetrics
+
+        bg = BackgroundMetrics(
+            name="cand",
+            version="v022s",
+            images=198,
+            conf_floor=0.05,
+            total_detections=60,
+            per_class={"cat": 60},
+            confidences={"cat": [0.9] * 60},
+        )
+        gate = evaluate_gate(
+            _result("cand", map50=0.6),
+            _limits(max_background_fp_per_image=0.02, deltas_are_the_only_criterion=True),
+            _result("base", map50=0.5, recall=0.6),
+            background=bg,
+            default_floor=0.5,
+        )
+        assert not any("background fp/image" in r for r in gate.reasons)
+        assert any("background criterion not enforced" in r for r in gate.reasons)
+
+    def test_degenerate_is_not_enforced_in_deltas_only_mode(self):
+        from frigate_learn.evaluation.degenerate import DegenerateMetrics
+
+        deg = DegenerateMetrics(
+            name="cand",
+            version="v022s",
+            images=100,
+            conf_floor=0.05,
+            total_detections=5,
+            per_probe={"pad:a": {"toilet": 5}},
+            per_class={"toilet": 5},
+            probe_set_id="set-1",
+        )
+        gate = evaluate_gate(
+            _result("cand", map50=0.6),
+            _limits(max_degenerate_detections=0, deltas_are_the_only_criterion=True),
+            _result("base", map50=0.5, recall=0.6),
+            degenerate=deg,
+            expected_probe_set="set-1",
+            default_floor=0.5,
+        )
+        assert not any("degenerate inputs" in r for r in gate.reasons)
+        assert any("degenerate criterion not enforced" in r for r in gate.reasons)
+
+    def test_default_mode_still_enforces_them(self):
+        from frigate_learn.evaluation.background import BackgroundMetrics
+
+        bg = BackgroundMetrics(
+            name="cand",
+            version="v022s",
+            images=198,
+            conf_floor=0.05,
+            total_detections=60,
+            per_class={"cat": 60},
+            confidences={"cat": [0.9] * 60},
+        )
+        gate = evaluate_gate(
+            _result("cand", map50=0.6),
+            _limits(max_background_fp_per_image=0.02),
+            _result("base", map50=0.5, recall=0.6),
+            background=bg,
+            default_floor=0.5,
+        )
+        assert gate.passed is False

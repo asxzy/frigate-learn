@@ -387,6 +387,16 @@ def status(ctx: click.Context) -> None:
     click.echo(f"Samples:  {total} (failures recorded: {failures})")
     for status_, count in by_status:
         click.echo(f"  {status_ or '?'}: {count}")
+    from .evaluation.gate import deployed_model
+
+    live = deployed_model(database)
+    if live is None:
+        click.echo("Deployed: (none recorded — `frigate-learn mark-deployed <model>`)")
+    else:
+        click.echo(
+            f"Deployed: {live['model_name']} ({live['version']}) "
+            f"since {live['deployed_at']}"
+        )
     click.echo()
     click.echo("Recent jobs:")
     for job in jobs:
@@ -1047,6 +1057,43 @@ def gate(ctx: click.Context, results_path: str | None, baseline: str) -> None:
         click.echo(f"[{'PASS' if res.passed else 'FAIL'}] {r.name}" + ("  (baseline)" if r.name == baseline else ""))
         for reason in res.reasons:
             click.echo(f"    - {reason}")
+
+
+@cli.command("mark-deployed")
+@click.argument("model")
+@click.option("--version", default="", help="Restrict to this version (default: latest passing row).")
+@click.pass_context
+def mark_deployed_cmd(ctx: click.Context, model: str, version: str) -> None:
+    """Record MODEL as the detector currently running on the box.
+
+    The gate ledger stores what a candidate scored; this records the operator's
+    decision that it is live, which is the only way the database can answer
+    "which model is deployed" later. Only a row that passed the gate can be
+    marked, and marking one clears the previous deployment.
+    """
+    from .evaluation.gate import latest_deployment, mark_deployed
+
+    config = _load_config(ctx)
+    database = _db(config)
+    database.migrate()
+    row = latest_deployment(database, model)
+    if row is None:
+        raise click.ClickException(
+            f"no gate verdict recorded for {model!r}: run `frigate-learn gate` first"
+        )
+    if version and row["version"] != version:
+        raise click.ClickException(
+            f"latest recorded verdict for {model!r} is version {row['version']!r}, "
+            f"not {version!r}"
+        )
+    try:
+        marked = mark_deployed(database, row["id"])
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(
+        f"marked deployed: {marked['model_name']} ({marked['version']}) "
+        f"at {marked['deployed_at']}"
+    )
 
 
 # --- deploy -----------------------------------------------------------------

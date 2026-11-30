@@ -1382,3 +1382,46 @@ But pretrained `yolo11l.pt` scores `dog` **0.8148** and the fine-tune scores
 0.8333/0.8333. The 27 golden `dog` images are simply harder for this
 architecture than for `yolov8l`. Training moved nothing, which is what
 `class_support.trunk: frozen` is for.
+
+## KI-042 — the ledger could not record what was deployed
+
+`Deployment.deployed` and `deployed_at` were in the schema from the start, but
+every writer hardcoded `deployed=False` (`deploy/hailo.py` passes
+`deployed=False`, `record_deployment` writes `1 if deployed else 0` and nothing
+ever passes `True`). The database could therefore answer "what did this
+candidate score" and never "what is on the box". Months later the question an
+operator actually asks — which model is running, and since when — was
+unanswerable.
+
+`mark_deployed(db, id)` sets the flag and a timestamp, and `deployed_model(db)`
+reads it back. Two rules make it trustworthy rather than a free-text field:
+
+- **Only a PASS can be marked.** Recording a gate-rejected candidate as live
+  would make the ledger assert a deployment the criteria forbid, and the reason
+  it failed would be lost. It raises instead.
+- **Exactly one row is live.** Marking clears every other row's flag, so a
+  superseded model is never reported as current.
+
+`frigate-learn mark-deployed <model>` writes it and `frigate-learn status`
+prints it, so it is visible without knowing the command exists.
+
+## KI-043 — a declared tradeoff must not silently disable the defect checks
+
+Switching to yolo11l needs `min_recall_delta` to admit a −0.021 recall delta.
+The lazy way is to null the limit. The problem is that the same block holds
+`max_background_fp_per_image` and `max_degenerate_detections`, so nulling one
+number quietly turns off the checks that catch a model hallucinating on empty
+background — a completely different failure that is not on the same axis as
+recall.
+
+`deployment.deltas_are_the_only_criterion` makes the switch explicit instead:
+the relative floors are enforced, the absolute ones are skipped, and **every
+verdict says so in its own reason lines**. The tradeoff is declared rather than
+hidden, and a candidate that started firing on background could not sneak
+through under cover of a recall decision.
+
+This is also why the background and degenerate numbers were worth measuring
+first: both candidates score **0** on both at the real operating point
+(KI-040), so the declared tradeoff hides nothing. Had yolo11l fired on
+background, the honest answer would have been to reject it, not to widen the
+gate.
