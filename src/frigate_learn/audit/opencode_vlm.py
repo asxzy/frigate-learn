@@ -92,6 +92,12 @@ class OpencodeVlmReconciler:
         # reuse that session's usage/quota state (HTTP 429). Give each reader
         # call a clean temp directory instead.
         env.pop("TMPDIR", None)
+        # OPENCODE_SESSION_ID is exported into every tool's environment, so a
+        # reader started from inside an agent session handed that id to the
+        # child and the child joined the *caller's* session instead of running
+        # one of its own: the audit stalled while the nested agent reasoned
+        # about the same crop. Each reader call is its own session.
+        env.pop("OPENCODE_SESSION_ID", None)
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         with tempfile.TemporaryDirectory(prefix="frigate-learn-opencode-vlm-") as tmp:
             events = Path(tmp) / "events.jsonl"

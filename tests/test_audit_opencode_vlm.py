@@ -241,3 +241,26 @@ def test_vlm_key_includes_model_and_agent():
     )
     assert "asxzy/x" in recon.vlm_key
     assert "scout" in recon.vlm_key
+
+
+def test_child_env_drops_the_calling_session_id(tmp_path, monkeypatch):
+    """The reader must not attach to the session that spawned it.
+
+    `OPENCODE_SESSION_ID` is exported into every tool's environment, so a reader
+    invoked from inside an agent session handed that id to the child. The child
+    then joined the *caller's* session instead of starting fresh, and the audit
+    sat there while the nested agent reasoned about the same crop -- the events
+    file it streamed showed the parent session's own tool calls. It never
+    finished, and nothing in the audit log said why.
+    """
+    seen = {}
+
+    def run(cmd, **kwargs):
+        seen["env"] = kwargs["env"]
+        kwargs["stdout"].write(_events('{"label_agrees": true, "box_covers_object": true}'))
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setenv("OPENCODE_SESSION_ID", "ses_parent_agent_session")
+    monkeypatch.setattr("frigate_learn.audit.opencode_vlm.subprocess.run", run)
+    build_reconciler("asxzy/model").agree(_image(tmp_path), "person")
+    assert "OPENCODE_SESSION_ID" not in seen["env"]
