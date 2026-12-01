@@ -66,6 +66,33 @@ def save_override(
     return entry
 
 
+def save_overrides(
+    audit_root: Path | str,
+    sample_ids: list[str],
+    status: str,
+    note: str = "",
+) -> dict[str, dict[str, object]]:
+    """Apply one verdict to many samples in a single atomic write."""
+    if status not in VALID_STATUSES:
+        raise OverrideError("status must be KEEP or DROP")
+    unique = list(dict.fromkeys(sample_ids or []))
+    if not unique:
+        raise OverrideError("no sample ids")
+    for sample_id in unique:
+        if not _valid_sample_id(sample_id):
+            raise OverrideError(f"invalid sample id: {sample_id}")
+    overrides = load_overrides(audit_root)
+    entry = {
+        "status": status,
+        "note": note.strip() if note else "",
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }
+    for sample_id in unique:
+        overrides[sample_id] = dict(entry)
+    _write(audit_root, overrides)
+    return {sample_id: dict(entry) for sample_id in unique}
+
+
 def remove_override(audit_root: Path | str, sample_id: str) -> bool:
     overrides = load_overrides(audit_root)
     if sample_id not in overrides:
@@ -73,6 +100,18 @@ def remove_override(audit_root: Path | str, sample_id: str) -> bool:
     del overrides[sample_id]
     _write(audit_root, overrides)
     return True
+
+
+def remove_overrides(audit_root: Path | str, sample_ids: list[str]) -> list[str]:
+    """Drop overrides for many samples in one write; returns the removed ids."""
+    overrides = load_overrides(audit_root)
+    removed = [sid for sid in dict.fromkeys(sample_ids or []) if sid in overrides]
+    if not removed:
+        return []
+    for sample_id in removed:
+        del overrides[sample_id]
+    _write(audit_root, overrides)
+    return removed
 
 
 def _valid_sample_id(sample_id: str) -> bool:
@@ -95,5 +134,7 @@ __all__ = [
     "OVERRIDES_FILE",
     "load_overrides",
     "remove_override",
+    "remove_overrides",
     "save_override",
+    "save_overrides",
 ]

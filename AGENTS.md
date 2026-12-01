@@ -40,11 +40,19 @@ sample.
   external import, deployment gate (vs. baseline, `deployments` ledger), Hailo
   deploy (ONNX → HEF), and the `frigate-learn run` orchestrator.
 - **Webapp (`frigate-learn web`):** FastAPI backend (`webapp/{app,api,queries,
-  serving,jobs}.py`) + no-build vanilla-JS SPA (`webapp/static/`). 20 endpoints
+  serving,jobs}.py`) + no-build vanilla-JS SPA (`webapp/static/`). 23 endpoints
   under `/api/*`, six views (Overview, Benchmark,
   Audit, Datasets, Training, Samples gallery), pipeline stages run
   in a background daemon thread (`jobs.py` JobManager, single job at a time,
   `jobs` SQLite ledger, bounded log tail). Localhost-only, no auth/CORS.
+  The Audit view is a review grid: audit artifacts are served as lazily built
+  JPEG thumbnails (`serving.resolve_audit_thumb`, cached under
+  `previews/audit_thumbs/<kind>/<sample>.jpg`), verdicts are applied in bulk
+  through `PUT /api/audit/overrides` (`queries.set_audit_overrides` →
+  `audit.overrides.save_overrides`, one atomic `overrides.json` write, unknown
+  ids rejected before anything is written) and undone through
+  `POST /api/audit/overrides/remove`; `GET /api/audit/ids` returns every id
+  matching the filters so "select all" spans pages, not just the current one.
 
 ## Commands
 

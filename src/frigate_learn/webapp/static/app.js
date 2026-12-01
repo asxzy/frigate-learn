@@ -598,19 +598,6 @@ document.querySelectorAll(".tab").forEach((t) => {
   t.addEventListener("click", () => activate(t.dataset.view));
 });
 
-document.addEventListener("keydown", (ev) => {
-  if (currentView !== "audit" || !auditState.detailId) return;
-  const t = ev.target;
-  if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT")) return;
-  if (ev.key === "ArrowLeft") {
-    auditNav(-1);
-    ev.preventDefault();
-  } else if (ev.key === "ArrowRight") {
-    auditNav(1);
-    ev.preventDefault();
-  }
-});
-
 async function renderOverview(sec) {
   const data = await api("/api/overview");
   refreshStageStrip(data);
@@ -914,9 +901,61 @@ async function renderBenchmark(sec) {
 }
 
 const auditState = {
-  status: "", label: "", offset: 0, limit: 100,
-  labels: [], detailId: null, updatedAt: null, viewSamples: [],
+  status: "", label: "", reason: "", overridden: "", offset: 0, limit: 100,
+  labels: [], reasons: [], updatedAt: null, viewSamples: [],
+  selected: new Set(), lastTargets: [], lbIndex: -1, total: 0,
+  staleAfterLightbox: false,
 };
+
+const AUDIT_REASON_LABELS = {
+  sam_failure: "SAM produced no mask",
+  sam_geometry: "SAM box broke the geometry gates",
+  vlm_failure: "VLM transport failure",
+  vlm_malformed: "VLM answer unparseable",
+  verification_failed: "VLM disagreed with the label",
+  verified_false_positive: "no object in the box",
+  human_override: "human override",
+};
+
+const AUDIT_CONDITION_LABELS = {
+  object_present: "object missing",
+  label_agrees: "label wrong",
+  box_covers_object: "box misses the object",
+  ambiguous_presence: "presence ambiguous",
+  presence_confirmed: "presence confirmed",
+  bbox_iou: "SAM box drifted too far",
+  mask_bbox_ratio: "mask does not fill the box",
+  mask_frigate_containment: "mask escapes the Frigate box",
+  mask_sam_containment: "mask escapes the SAM box",
+};
+
+function auditReasonText(reason) {
+  if (!reason) return "all stages agreed";
+  return AUDIT_REASON_LABELS[reason] || reason;
+}
+
+function auditConditionText(cond) {
+  if (!cond) return "";
+  const text = String(cond);
+  const key = text.split(":").pop();
+  const label = AUDIT_CONDITION_LABELS[key] || key;
+  return text.includes(":") ? "geometry — " + label : label;
+}
+
+function auditQueryParams() {
+  const p = new URLSearchParams();
+  if (auditState.status) p.set("status", auditState.status);
+  if (auditState.label) p.set("label", auditState.label);
+  if (auditState.reason) p.set("reason", auditState.reason);
+  if (auditState.overridden) p.set("overridden", auditState.overridden);
+  return p;
+}
+
+function auditResetAndRender() {
+  auditState.offset = 0;
+  auditState.selected.clear();
+  render("audit");
+}
 
 const AUDIT_CHECKS = [
   ["label_agrees", "reader agrees with label"],
@@ -924,15 +963,15 @@ const AUDIT_CHECKS = [
 ];
 
 async function renderAudit(sec) {
-  const params = new URLSearchParams();
-  if (auditState.status) params.set("status", auditState.status);
-  if (auditState.label) params.set("label", auditState.label);
+  const params = auditQueryParams();
   params.set("limit", auditState.limit);
   params.set("offset", auditState.offset);
   const data = await api("/api/audit?" + params.toString());
   auditState.labels = data.labels || [];
+  auditState.reasons = data.reasons || [];
   auditState.updatedAt = data.updated_at;
   auditState.viewSamples = data.samples || [];
+  auditState.total = data.total || 0;
   sec.innerHTML = "";
   const s = data.stats || {};
   const updated = fmtTs(data.updated_at) || "—";
@@ -945,36 +984,76 @@ async function renderAudit(sec) {
     return;
   }
 
-  const cards = h("div", "cards");
-  cards.appendChild(countCard("Samples", s.total, `processed ${num(s.processed, 0)}`));
-  cards.appendChild(countCard("SAM ok", s.sam_ok, `failures ${num(s.sam_fail, 0)}`));
-  cards.appendChild(countCard("VLM verdicts", s.vlm_calls, `failed ${num(s.vlm_fail, 0)} · pending ${num(s.vlm_transport, 0)}`));
-  cards.appendChild(countCard("SAM + VLM agree", s.agreements, `disagreements ${num(s.disagreements, 0)}`));
-  cards.appendChild(countCard("Accepted", s.accepted, "kept for training"));
-  cards.appendChild(countCard("Dropped", s.dropped, "rejected by a stage"));
-  cards.appendChild(countCard("Pending", s.pending, "VLM transport — retry with --resume"));
-  cards.appendChild(countCard("Acceptance", (s.acceptance_rate * 100).toFixed(1) + "%",
-    `positives ${num(s.positives_written, 0)} · hard negatives ${num(s.hard_negatives_written, 0)}`));
-  sec.appendChild(cards);
-
   const banner = auditFailureBanner(s);
   if (banner) sec.appendChild(banner);
+  sec.appendChild(auditSummaryChips(s));
+  sec.appendChild(auditToolbar(data));
+  sec.appendChild(auditBatchBar(data));
+  sec.appendChild(auditGrid(data));
+  sec.appendChild(auditStatsBlock(s));
+  sec.appendChild(auditTableBlock(data));
+}
 
-  sec.appendChild(tableCaption("Decision funnel · one object per row, width = share of candidates"));
-  sec.appendChild(renderAuditFunnel(s));
+function auditSummaryChips(s) {
+  const wrap = h("div", "audit-chips");
+  const add = (text, count, tone, onclick, title, active) => {
+    const chip = h("button", "audit-chip" + (tone ? " chip-" + tone : "") + (active ? " chip-on" : ""), text + " " + num(count, 0));
+    chip.type = "button";
+    if (title) chip.title = title;
+    chip.addEventListener("click", onclick);
+    wrap.appendChild(chip);
+    return chip;
+  };
+  const active = (status, reason) =>
+    auditState.status === status && auditState.reason === reason && !auditState.overridden;
+  add("all", s.total, "", () => {
+    auditState.status = "";
+    auditState.reason = "";
+    auditState.overridden = "";
+    auditResetAndRender();
+  }, "clear the verdict, reason and override filters", active("", ""));
+  add("KEEP", s.accepted, "pass", () => {
+    auditState.status = "KEEP";
+    auditState.reason = "";
+    auditResetAndRender();
+  }, "keep only accepted samples", active("KEEP", ""));
+  add("DROP", s.dropped, "fail", () => {
+    auditState.status = "DROP";
+    auditState.reason = "";
+    auditResetAndRender();
+  }, "keep only rejected samples", active("DROP", ""));
+  add("PENDING", s.pending, "running", () => {
+    auditState.status = "PENDING";
+    auditState.reason = "";
+    auditResetAndRender();
+  }, "keep only samples whose VLM call failed", active("PENDING", ""));
+  add("SAM failed", s.sam_fail, "fail", () => {
+    auditState.status = "";
+    auditState.reason = "sam_failure";
+    auditResetAndRender();
+  }, "keep only samples where SAM produced no mask", active("", "sam_failure"));
+  wrap.appendChild(h("span", "status-line audit-acceptance",
+    `${(s.acceptance_rate * 100).toFixed(1)}% accepted · ${num(s.positives_written, 0)} positives · ${num(s.hard_negatives_written, 0)} hard negatives written`));
+  return wrap;
+}
 
-  sec.appendChild(tableCaption("Per class"));
-  sec.appendChild(renderAuditClassBars(s.by_class || {}));
-
+function auditToolbar(data) {
   const bar = h("div", "filter-bar");
-  const statusSel = filterSelect("Verdict", ["KEEP", "DROP", "PENDING"], auditState.status,
-    (v) => { auditState.status = v; auditState.offset = 0; auditState.detailId = null; render("audit"); },
-    { KEEP: "Accepted", DROP: "Dropped", PENDING: "Pending" });
-  const labelSel = filterSelect("Label", auditState.labels.slice().sort(), auditState.label,
-    (v) => { auditState.label = v; auditState.offset = 0; auditState.detailId = null; render("audit"); });
-  bar.appendChild(statusSel);
-  bar.appendChild(labelSel);
-  bar.appendChild(h("span", "status-line", `${data.total} samples`));
+  bar.appendChild(filterSelect("Verdict", ["KEEP", "DROP", "PENDING"], auditState.status,
+    (v) => { auditState.status = v; auditResetAndRender(); },
+    { KEEP: "Accepted", DROP: "Dropped", PENDING: "Pending" }));
+  bar.appendChild(filterSelect("Label", auditState.labels.slice().sort(), auditState.label,
+    (v) => { auditState.label = v; auditResetAndRender(); }));
+  bar.appendChild(filterSelect("Reason", auditState.reasons.slice().sort(), auditState.reason,
+    (v) => { auditState.reason = v; auditResetAndRender(); },
+    Object.fromEntries(
+      [...new Set([...auditState.reasons, auditState.reason, ...Object.keys(AUDIT_REASON_LABELS)])]
+        .filter(Boolean)
+        .map((r) => [r, auditReasonText(r)]),
+    )));
+  bar.appendChild(filterSelect("Override", ["yes", "no"], auditState.overridden,
+    (v) => { auditState.overridden = v; auditResetAndRender(); },
+    { yes: "overridden by a human", no: "pipeline verdict only" }));
   const prev = h("button", "btn", "← prev");
   prev.disabled = auditState.offset <= 0;
   prev.addEventListener("click", () => {
@@ -989,68 +1068,410 @@ async function renderAudit(sec) {
   });
   bar.appendChild(prev);
   bar.appendChild(next);
-  sec.appendChild(bar);
+  const first = data.total ? auditState.offset + 1 : 0;
+  const last = auditState.offset + (data.samples || []).length;
+  bar.appendChild(h("span", "status-line audit-page",
+    `${first}–${last} of ${data.total} matching · ${num(data.stats.total, 0)} audited`));
+  return bar;
+}
 
-  if (auditState.detailId) {
-    await renderAuditDetail(sec, null, auditState.detailId);
+function auditBatchBar(data) {
+  const bar = h("div", "audit-batch");
+  const selected = [...auditState.selected];
+  const noteInput = document.createElement("input");
+  noteInput.className = "override-note audit-batch-note";
+  noteInput.placeholder = "note for the batch (optional)";
+  const noteValue = () => noteInput.value.trim();
+
+  if (auditState.lastTargets.length) {
+    const undo = h("button", "btn", `undo ${auditState.lastTargets.length} change${auditState.lastTargets.length === 1 ? "" : "s"}`);
+    undo.addEventListener("click", () => undoAuditBatch(auditState.lastTargets.slice()));
+    bar.appendChild(undo);
   }
 
-  sec.appendChild(tableCaption("Samples · SAM + VLM reconciliation"));
+  if (!selected.length) {
+    bar.appendChild(h("span", "status-line audit-batch-hint",
+      "tick thumbnails to batch them, hover a card and press ✗ to reject it outright, click a card to review it"));
+    const all = h("button", "btn", `select all ${data.total} matching`);
+    all.title = "select every sample that matches the current filters, not just this page";
+    all.addEventListener("click", selectAllMatchingAudit);
+    bar.appendChild(all);
+    return bar;
+  }
+
+  bar.appendChild(h("span", "audit-batch-count", `${selected.length} selected`));
+  bar.appendChild(noteInput);
+  const drop = h("button", "btn btn-batch-drop", "reject selected");
+  drop.addEventListener("click", () => submitAuditBatch(selected, "DROP", noteValue()));
+  const keep = h("button", "btn", "keep selected");
+  keep.addEventListener("click", () => submitAuditBatch(selected, "KEEP", noteValue()));
+  const clear = h("button", "btn", "clear");
+  clear.addEventListener("click", () => {
+    auditState.selected.clear();
+    render("audit");
+  });
+  bar.appendChild(drop);
+  bar.appendChild(keep);
+  bar.appendChild(clear);
+  const all = h("button", "btn", `select all ${data.total}`);
+  all.addEventListener("click", selectAllMatchingAudit);
+  bar.appendChild(all);
+  return bar;
+}
+
+function auditGrid(data) {
+  const grid = h("div", "audit-grid");
   const samples = data.samples || [];
   if (!samples.length) {
-    sec.appendChild(h("div", "placeholder", "no audit samples match the current filters"));
+    grid.appendChild(h("div", "placeholder", "no audit samples match the current filters"));
+    return grid;
+  }
+  samples.forEach((smp, i) => grid.appendChild(auditCard(smp, i)));
+  return grid;
+}
+
+function toggleAuditPick(sampleId, on) {
+  if (on === undefined) on = !auditState.selected.has(sampleId);
+  if (on) auditState.selected.add(sampleId);
+  else auditState.selected.delete(sampleId);
+  const card = document.querySelector(`#view-audit .audit-card[data-sample="${CSS.escape(sampleId)}"]`);
+  if (card) {
+    card.classList.toggle("picked", auditState.selected.has(sampleId));
+    const box = card.querySelector("input[type=checkbox]");
+    if (box) box.checked = auditState.selected.has(sampleId);
+  }
+  renderAuditBatchBarInPlace();
+}
+
+function auditCard(smp, index) {
+  const picked = auditState.selected.has(smp.sample_id);
+  const card = h("div", "audit-card" + (picked ? " picked" : ""));
+  card.dataset.sample = smp.sample_id;
+  if (smp.override) card.classList.add("overridden");
+
+  const stage = h("div", "audit-card-stage");
+  if (smp.thumb_url) {
+    const img = document.createElement("img");
+    img.loading = "lazy";
+    img.src = smp.thumb_url;
+    img.alt = smp.sample_id;
+    stage.appendChild(img);
   } else {
-    const table = h("table");
-    table.innerHTML = `
-      <thead><tr><th>sample</th><th>camera</th><th>Frigate</th><th>SAM</th><th>verdict</th><th>reason</th>
-      <th>failing</th><th>artifacts</th><th></th></tr></thead>
-      <tbody></tbody>`;
-    const tbody = table.querySelector("tbody");
-    for (const smp of samples) {
-      const tr = h("tr");
-      const failTxt = (smp.failing_conditions || []).join(", ") || "—";
-      const artifacts = [];
-      if (smp.has_reconciliation) artifacts.push("recon");
-      if (smp.has_mask) artifacts.push("mask");
-      tr.innerHTML = `
-        <td class="mono">${esc(smp.sample_id.slice(0, 12))}</td>
-        <td>${esc((smp.source_extra && smp.source_extra.camera) || "—")}</td>
-        <td>${esc(smp.frigate_label || "—")}</td>
-        <td>${esc(smp.sam_class || "—")}</td>
-        <td>${pill(smp.status || "—", auditPillClass(smp.status))}${smp.override ? " *" : ""}</td>
-        <td>${esc(smp.reason || "—")}</td>
-        <td>${esc(failTxt)}</td>
-        <td>${esc(artifacts.join(" · ") || "—")}</td>`;
-      const td = h("td");
-      const btn = h("button", "btn", smp.sample_id === auditState.detailId ? "hide" : "detail");
-      btn.dataset.sample = smp.sample_id;
-      btn.addEventListener("click", () => {
-        auditState.detailId = smp.sample_id === auditState.detailId ? null : smp.sample_id;
-        refreshAuditButtons(null);
-        if (!auditState.detailId) {
-          const p = document.querySelector("#view-audit .detail-panel");
-          if (p) p.remove();
-          return;
-        }
-        renderAuditDetail(section("audit"), null, auditState.detailId).then(() => {
-          const p = document.querySelector("#view-audit .detail-panel");
-          if (p) p.scrollIntoView({ block: "nearest" });
-        });
-      });
-      td.appendChild(btn);
-      tr.appendChild(td);
-      tbody.appendChild(tr);
+    stage.appendChild(h("div", "noimg", "no reconciliation image"));
+  }
+  const verdict = h("span", "pill " + auditPillClass(smp.status), smp.status || "—");
+  if (smp.override) verdict.title = `pipeline said ${smp.pipeline_status} — a human overrode it`;
+  verdict.classList.add("audit-card-verdict");
+  stage.appendChild(verdict);
+
+  const pick = document.createElement("input");
+  pick.type = "checkbox";
+  pick.className = "audit-pick";
+  pick.checked = picked;
+  pick.title = "select this sample for a batch verdict";
+  pick.addEventListener("click", (ev) => ev.stopPropagation());
+  pick.addEventListener("change", () => toggleAuditPick(smp.sample_id, pick.checked));
+  stage.appendChild(pick);
+
+  const quick = h("button", "audit-quick-drop", "✗");
+  quick.type = "button";
+  quick.title = "reject this sample now (no batch needed)";
+  quick.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    submitAuditBatch([smp.sample_id], "DROP", "");
+  });
+  stage.appendChild(quick);
+
+  stage.addEventListener("click", () => openAuditLightbox(index));
+  stage.tabIndex = 0;
+  stage.setAttribute("role", "button");
+  stage.setAttribute("aria-label", `review ${smp.sample_id}`);
+  stage.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter" || ev.key === " ") {
+      ev.preventDefault();
+      openAuditLightbox(index);
     }
-    sec.appendChild(table);
-    refreshAuditButtons(table);
+  });
+  card.appendChild(stage);
+
+  const meta = h("div", "audit-card-meta");
+  const line1 = h("div", "audit-card-line");
+  line1.appendChild(h("span", "audit-card-label", smp.frigate_label || "—"));
+  if (smp.camera) line1.appendChild(h("span", "muted", " · " + smp.camera));
+  meta.appendChild(line1);
+  meta.appendChild(h("div", "audit-card-reason", auditReasonText(smp.reason)));
+  const conditions = (smp.failing_conditions || []).map(auditConditionText).filter(Boolean);
+  if (conditions.length) {
+    meta.appendChild(h("div", "audit-card-cond", conditions.join(" · ")));
+  }
+  card.appendChild(meta);
+  return card;
+}
+
+function renderAuditBatchBarInPlace() {
+  const sec = section("audit");
+  const old = sec.querySelector(".audit-batch");
+  if (!old) return;
+  const previousNote = old.querySelector(".audit-batch-note");
+  const note = previousNote ? previousNote.value : "";
+  const bar = auditBatchBar({ total: auditState.total });
+  const nextNote = bar.querySelector(".audit-batch-note");
+  if (nextNote && note) nextNote.value = note;
+  old.replaceWith(bar);
+}
+
+async function selectAllMatchingAudit() {
+  const params = auditQueryParams();
+  try {
+    const data = await api("/api/audit/ids?" + params.toString());
+    for (const id of data.ids || []) auditState.selected.add(id);
+    render("audit");
+  } catch (e) {
+    errorBox(section("audit"), e.message);
   }
 }
 
-function refreshAuditButtons(table) {
-  const scope = table || document.querySelector("#view-audit");
-  if (!scope) return;
-  for (const btn of scope.querySelectorAll("button[data-sample]")) {
-    btn.textContent = btn.dataset.sample === auditState.detailId ? "hide" : "detail";
+async function submitAuditBatch(ids, status, note, opts) {
+  if (!ids.length) return;
+  const options = opts || {};
+  if (status === "DROP" && ids.length > 50 && !options.confirmed) {
+    const ok = window.confirm(
+      `Reject ${ids.length} samples?\n\nThis writes ${ids.length} DROP overrides in one go. ` +
+      `The batch bar offers an undo afterwards.`
+    );
+    if (!ok) return;
+    options.confirmed = true;
+  }
+  const sec = section("audit");
+  try {
+    const res = await api("/api/audit/overrides", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sample_ids: ids, status, note: note || "" }),
+    });
+    const updated = res.updated || [];
+    for (const id of updated) auditState.selected.delete(id);
+    auditState.lastTargets = updated;
+    if (options.fromLightbox) {
+      applyAuditLocally(updated, status, res.overrides || {});
+      auditState.staleAfterLightbox = true;
+      if (auditState.lbIndex >= (auditState.viewSamples || []).length - 1) {
+        auditState.staleAfterLightbox = false;
+        closeLightbox();
+        render("audit");
+        return;
+      }
+      auditState.lbIndex += 1;
+      renderAuditLightbox();
+      return;
+    }
+    closeLightbox();
+    auditState.staleAfterLightbox = false;
+    render("audit");
+  } catch (e) {
+    errorBox(sec, e.message);
+  }
+}
+
+function applyAuditLocally(ids, status, overrides) {
+  const wanted = new Set(ids);
+  for (const smp of auditState.viewSamples || []) {
+    if (!wanted.has(smp.sample_id)) continue;
+    if (!smp.override) smp.pipeline_status = smp.status;
+    smp.status = status;
+    smp.override = overrides[smp.sample_id] || { status };
+  }
+}
+
+async function undoAuditBatch(ids) {
+  if (!ids.length) return;
+  try {
+    await api("/api/audit/overrides/remove", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sample_ids: ids }),
+    });
+    auditState.lastTargets = [];
+    render("audit");
+  } catch (e) {
+    errorBox(section("audit"), e.message);
+  }
+}
+
+async function clearAuditOverride(sampleId) {
+  try {
+    await api("/api/audit/overrides/" + encodeURIComponent(sampleId), { method: "DELETE" });
+    const smp = (auditState.viewSamples || []).find((s) => s.sample_id === sampleId);
+    if (smp) {
+      if (smp.pipeline_status) smp.status = smp.pipeline_status;
+      smp.pipeline_status = null;
+      smp.override = null;
+    }
+    auditState.staleAfterLightbox = true;
+    if (auditState.lbIndex >= 0) renderAuditLightbox();
+    else render("audit");
+  } catch (e) {
+    errorBox(section("audit"), e.message);
+  }
+}
+
+function auditStatsBlock(s) {
+  const box = document.createElement("details");
+  box.className = "audit-details";
+  const sum = document.createElement("summary");
+  sum.textContent = "decision funnel and per-class breakdown";
+  box.appendChild(sum);
+  box.appendChild(tableCaption("Decision funnel · one object per row, width = share of candidates"));
+  box.appendChild(renderAuditFunnel(s));
+  box.appendChild(tableCaption("Per class"));
+  box.appendChild(renderAuditClassBars(s.by_class || {}));
+  return box;
+}
+
+function auditTableBlock(data) {
+  const box = document.createElement("details");
+  box.className = "audit-details";
+  const sum = document.createElement("summary");
+  sum.textContent = "sample table (text view)";
+  box.appendChild(sum);
+  const samples = data.samples || [];
+  if (!samples.length) {
+    box.appendChild(h("div", "placeholder", "no audit samples match the current filters"));
+    return box;
+  }
+  const table = h("table");
+  table.innerHTML = `
+    <thead><tr><th>sample</th><th>camera</th><th>Frigate</th><th>SAM</th><th>verdict</th><th>reason</th>
+    <th>failing</th><th>artifacts</th><th></th></tr></thead>
+    <tbody></tbody>`;
+  const tbody = table.querySelector("tbody");
+  samples.forEach((smp, i) => {
+    const tr = h("tr");
+    const failTxt = (smp.failing_conditions || []).map(auditConditionText).join(", ") || "—";
+    const artifacts = [];
+    if (smp.has_reconciliation) artifacts.push("recon");
+    if (smp.has_mask) artifacts.push("mask");
+    if (smp.has_vlm) artifacts.push("vlm");
+    tr.innerHTML = `
+      <td class="mono">${esc(smp.sample_id.slice(0, 12))}</td>
+      <td>${esc(smp.camera || "—")}</td>
+      <td>${esc(smp.frigate_label || "—")}</td>
+      <td>${esc(smp.sam_class || "—")}</td>
+      <td>${pill(smp.status || "—", auditPillClass(smp.status))}${smp.override ? " *" : ""}</td>
+      <td>${esc(auditReasonText(smp.reason))}</td>
+      <td>${esc(failTxt)}</td>
+      <td>${esc(artifacts.join(" · ") || "—")}</td>`;
+    const td = h("td");
+    const btn = h("button", "btn", "review");
+    btn.dataset.sample = smp.sample_id;
+    btn.addEventListener("click", () => openAuditLightbox(i));
+    td.appendChild(btn);
+    tr.appendChild(td);
+    tbody.appendChild(tr);
+  });
+  box.appendChild(table);
+  return box;
+}
+
+function openAuditLightbox(index) {
+  const list = auditState.viewSamples || [];
+  if (!list.length) return;
+  auditState.lbIndex = Math.max(0, Math.min(index, list.length - 1));
+  renderAuditLightbox();
+}
+
+async function renderAuditLightbox() {
+  const list = auditState.viewSamples || [];
+  const smp = list[auditState.lbIndex];
+  const lb = $("#lightbox");
+  if (!smp) {
+    closeLightbox();
+    return;
+  }
+  lb.hidden = false;
+  lb.innerHTML = "";
+  const panel = h("div", "lightbox-panel");
+
+  const stage = h("div", "lightbox-stage");
+  const img = document.createElement("img");
+  img.alt = smp.sample_id;
+  img.src = smp.image_url || `/audit-images/${encodeURIComponent(smp.sample_id)}/reconciliation`;
+  img.addEventListener("error", () => {
+    stage.innerHTML = "";
+    stage.appendChild(h("div", "placeholder lb-note", "no reconciliation image for this sample"));
+  });
+  stage.appendChild(img);
+  panel.appendChild(stage);
+
+  const meta = h("div", "lightbox-meta");
+  meta.appendChild(h("span", "mono", smp.sample_id.slice(0, 12)));
+  meta.appendChild(pillNode(smp.status || "—", auditPillClass(smp.status)));
+  if (smp.override) {
+    meta.appendChild(pillNode("override", "warn", `pipeline said ${smp.pipeline_status}`));
+  }
+  meta.appendChild(h("span", null, smp.frigate_label || "—"));
+  if (smp.sam_class && smp.sam_class !== smp.frigate_label) {
+    meta.appendChild(h("span", "muted", "SAM: " + smp.sam_class));
+  }
+  if (smp.camera) meta.appendChild(h("span", "muted", smp.camera));
+  meta.appendChild(h("span", "muted", auditReasonText(smp.reason)));
+  meta.appendChild(h("span", "muted", `${auditState.lbIndex + 1} / ${list.length}`));
+  panel.appendChild(meta);
+
+  const conds = (smp.failing_conditions || []).map(auditConditionText).filter(Boolean);
+  if (conds.length) {
+    const row = h("div", "lightbox-conds");
+    for (const cnd of conds) row.appendChild(pillNode("✗ " + cnd, "fail"));
+    panel.appendChild(row);
+  }
+
+  const actions = h("div", "lightbox-qual");
+  const prev = h("button", null, "← prev");
+  prev.disabled = auditState.lbIndex <= 0;
+  prev.addEventListener("click", () => {
+    auditState.lbIndex -= 1;
+    renderAuditLightbox();
+  });
+  const next = h("button", null, "next →");
+  next.disabled = auditState.lbIndex >= list.length - 1;
+  next.addEventListener("click", () => {
+    auditState.lbIndex += 1;
+    renderAuditLightbox();
+  });
+  const keep = h("button", "lb-keep", "✓ keep");
+  keep.addEventListener("click", () => submitAuditBatch([smp.sample_id], "KEEP", "", { fromLightbox: true }));
+  const drop = h("button", "lb-drop", "✗ reject");
+  drop.title = "mark this sample DROP (or press x)";
+  drop.addEventListener("click", () => {
+    submitAuditBatch([smp.sample_id], "DROP", "", { fromLightbox: true });
+  });
+  const close = h("button", null, "close");
+  close.addEventListener("click", closeLightbox);
+  actions.appendChild(prev);
+  actions.appendChild(next);
+  actions.appendChild(keep);
+  actions.appendChild(drop);
+  if (smp.override) {
+    const reset = h("button", null, "remove override");
+    reset.addEventListener("click", () => clearAuditOverride(smp.sample_id));
+    actions.appendChild(reset);
+  }
+  actions.appendChild(close);
+  panel.appendChild(actions);
+
+  const more = document.createElement("details");
+  more.className = "lightbox-more";
+  const msum = document.createElement("summary");
+  msum.textContent = "full audit detail (SAM, geometry, VLM)" ;
+  more.appendChild(msum);
+  panel.appendChild(more);
+  lb.appendChild(panel);
+
+  try {
+    const det = await api("/api/audit/" + encodeURIComponent(smp.sample_id));
+    more.appendChild(renderAuditDetailBody(det));
+  } catch (e) {
+    more.appendChild(h("div", "placeholder", e.message));
   }
 }
 
@@ -1132,65 +1553,9 @@ function renderAuditClassBars(byClass) {
   return wrap;
 }
 
-function auditNav(delta) {
-  const list = auditState.viewSamples || [];
-  if (!auditState.detailId || list.length < 2) return;
-  const i = list.findIndex((x) => x.sample_id === auditState.detailId);
-  if (i === -1) return;
-  auditState.detailId = list[(i + delta + list.length) % list.length].sample_id;
-  renderAuditDetail(section("audit"), null, auditState.detailId);
-  refreshAuditButtons(null);
-}
-
-async function setAuditOverride(sampleId, status, noteInput) {
-  try {
-    await api("/api/audit/overrides/" + encodeURIComponent(sampleId), {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ status, note: noteInput.value }),
-    });
-    render("audit");
-  } catch (e) {
-    errorBox(section("audit").querySelector(".detail-override"), e.message);
-  }
-}
-
-async function renderAuditDetail(sec, table, sampleId) {
-  const seq = (auditState.detailSeq = (auditState.detailSeq || 0) + 1);
-  if (!sampleId) {
-    const prev = sec.querySelector(".detail-panel");
-    if (prev) prev.remove();
-    return;
-  }
-  const det = await api("/api/audit/" + encodeURIComponent(sampleId));
-  if (seq !== auditState.detailSeq) return;
-  const panel = h("div", "detail-panel");
-  const navList = auditState.viewSamples || [];
-  const navIdx = navList.findIndex((x) => x.sample_id === sampleId);
-  const nav = h("div", "detail-nav");
-  const prevBtn = h("button", "btn", "← prev");
-  prevBtn.disabled = navList.length < 2;
-  prevBtn.addEventListener("click", () => auditNav(-1));
-  const nextBtn = h("button", "btn", "next →");
-  nextBtn.disabled = navList.length < 2;
-  nextBtn.addEventListener("click", () => auditNav(1));
-  const navCam = navIdx >= 0 && navList[navIdx].source_extra ? navList[navIdx].source_extra.camera : null;
-  const navBtns = h("div", "detail-nav-btns");
-  navBtns.appendChild(prevBtn);
-  navBtns.appendChild(nextBtn);
-  const closeNav = h("button", "btn", "close");
-  closeNav.addEventListener("click", () => {
-    auditState.detailId = null;
-    const p = document.querySelector("#view-audit .detail-panel");
-    if (p) p.remove();
-    refreshAuditButtons(null);
-  });
-  navBtns.appendChild(closeNav);
-  nav.appendChild(navBtns);
-  nav.appendChild(h("span", "detail-nav-info",
-    navIdx >= 0 ? `sample ${navIdx + 1} of ${navList.length}${navCam ? " · " + esc(navCam) : ""}` : ""));
-  panel.appendChild(nav);
-
+function renderAuditDetailBody(det) {
+  const sampleId = det.sample_id;
+  const body = h("div", "detail-body");
   const d = det.decision || {};
   const prov = det.provenance || {};
   const source = prov.source || {};
@@ -1202,12 +1567,12 @@ async function renderAuditDetail(sec, table, sampleId) {
   const head = h("div", "detail-head");
   head.appendChild(h("h2", null, `audit ${esc(sampleId)}`));
   head.appendChild(pillNode(d.status || "—", auditPillClass(d.status)));
-  head.appendChild(pillNode(d.reason || "ok", "ignored"));
+  head.appendChild(pillNode(auditReasonText(d.reason), "ignored"));
   for (const cond of d.failing_conditions || []) {
-    head.appendChild(pillNode("✗ " + cond, "fail"));
+    head.appendChild(pillNode("✗ " + auditConditionText(cond), "fail"));
   }
   if (det.override) head.appendChild(pillNode("override → " + det.override.status, "warn"));
-  panel.appendChild(head);
+  body.appendChild(head);
 
   const failing = d.failing_conditions || [];
   const labelsWrap = h("div", "detail-labels");
@@ -1229,7 +1594,7 @@ async function renderAuditDetail(sec, table, sampleId) {
     pendingDec ? "pending" : (agreeOk ? "agree" : "mismatch"),
     pendingDec ? "" : (agreeOk ? "ok" : "warn"),
   ));
-  panel.appendChild(labelsWrap);
+  body.appendChild(labelsWrap);
 
   const imgs = h("div", "detail-imgs");
   if (det.artifacts && det.artifacts.reconciliation) {
@@ -1263,7 +1628,7 @@ async function renderAuditDetail(sec, table, sampleId) {
     fig.appendChild(h("div", "audit-caption", "SAM binary mask (crop space)"));
     imgs.appendChild(fig);
   }
-  panel.appendChild(imgs);
+  body.appendChild(imgs);
 
   const ovr = det.override || null;
   const ovrSection = h("div", "detail-override");
@@ -1277,23 +1642,19 @@ async function renderAuditDetail(sec, table, sampleId) {
   if (ovr && ovr.note) noteInput.value = ovr.note;
   const ovrBtns = h("div", "detail-nav-btns");
   const keepBtn = h("button", "btn", "force KEEP");
-  keepBtn.addEventListener("click", () => setAuditOverride(sampleId, "KEEP", noteInput));
+  keepBtn.addEventListener("click", () => submitAuditBatch([sampleId], "KEEP", noteInput.value));
   const dropBtn = h("button", "btn", "force DROP");
-  dropBtn.addEventListener("click", () => setAuditOverride(sampleId, "DROP", noteInput));
+  dropBtn.addEventListener("click", () => submitAuditBatch([sampleId], "DROP", noteInput.value));
   ovrBtns.appendChild(keepBtn);
   ovrBtns.appendChild(dropBtn);
   if (ovr) {
     const clearBtn = h("button", "btn", "remove override");
-    clearBtn.addEventListener("click", () => {
-      api("/api/audit/overrides/" + encodeURIComponent(sampleId), { method: "DELETE" })
-        .then(() => render("audit"))
-        .catch((e) => errorBox(ovrSection, e.message));
-    });
+    clearBtn.addEventListener("click", () => clearAuditOverride(sampleId));
     ovrBtns.appendChild(clearBtn);
   }
   ovrSection.appendChild(noteInput);
   ovrSection.appendChild(ovrBtns);
-  panel.appendChild(ovrSection);
+  body.appendChild(ovrSection);
 
   const sourceMeta = [
     ["sample id", sampleId],
@@ -1303,13 +1664,13 @@ async function renderAuditDetail(sec, table, sampleId) {
     ...Object.entries(d.source_extra || {}).map(([k, v]) => [k, typeof v === "object" ? "…" : String(v)]),
   ];
   const meta = det.meta || {};
-  panel.appendChild(renderKvSection("Source", sourceMeta));
-  panel.appendChild(renderKvSection("Models", [
+  body.appendChild(renderKvSection("Source", sourceMeta));
+  body.appendChild(renderKvSection("Models", [
     ["sam key", meta.sam_key || "—"],
     ["vlm key", meta.vlm_key || "—"],
     ["pipeline version", num(meta.pipeline_version, 0) || "—"],
   ]));
-  panel.appendChild(renderKvSection("SAM result", samFailed ? [
+  body.appendChild(renderKvSection("SAM result", samFailed ? [
     ["stage", "failed (sam_failure)"],
     ["result", "no mask, no box — sample dropped before geometry/VLM"],
   ] : [
@@ -1318,7 +1679,7 @@ async function renderAuditDetail(sec, table, sampleId) {
     ["refined box", Array.isArray(sam.bbox) ? sam.bbox.map((v) => num(v)).join(", ") : "—"],
     ["mask area (px)", num(sam.mask_area, 0)],
   ]));
-  panel.appendChild(renderKvSection("Geometry", [
+  body.appendChild(renderKvSection("Geometry", [
     ["bbox IoU", num(geometry.bbox_iou, 3)],
     ["mask / box ratio", num(geometry.mask_bbox_ratio, 3)],
     ["mask in Frigate box", num(geometry.mask_frigate_containment, 3)],
@@ -1372,12 +1733,8 @@ async function renderAuditDetail(sec, table, sampleId) {
   right.appendChild(h("h2", "card-title", "VLM independent verdict"));
   right.appendChild(checkBox);
   right.appendChild(decisionBox);
-  panel.appendChild(right);
-  const prevPanel = sec.querySelector(".detail-panel");
-  if (prevPanel) prevPanel.remove();
-  const tableEl = sec.querySelector("table");
-  if (tableEl) sec.insertBefore(panel, tableEl);
-  else sec.appendChild(panel);
+  body.appendChild(right);
+  return body;
 }
 
 function renderKvSection(title, pairs) {
@@ -1617,7 +1974,9 @@ function filterSelect(label, options, current, onChange, display) {
   const empty = h("option", null, "All");
   empty.value = "";
   select.appendChild(empty);
-  for (const o of options) {
+  const values = options.slice();
+  if (current && !values.includes(current)) values.push(current);
+  for (const o of values) {
     const opt = h("option", null, display ? (display[o] || o) : o);
     opt.value = o;
     select.appendChild(opt);
@@ -1692,6 +2051,7 @@ async function loadTriageGrid() {
 async function openLightbox(list, idx) {
   triageState.list = list;
   triageState.idx = Math.max(0, Math.min(idx, list.length - 1));
+  auditState.lbIndex = -1;
   $("#lightbox").hidden = false;
   await renderLightbox();
 }
@@ -1811,6 +2171,12 @@ function closeLightbox() {
   const lb = $("#lightbox");
   lb.hidden = true;
   lb.innerHTML = "";
+  auditState.lbIndex = -1;
+  triageState.idx = 0;
+  if (auditState.staleAfterLightbox) {
+    auditState.staleAfterLightbox = false;
+    if (currentView === "audit") render("audit");
+  }
 }
 
 document.addEventListener("keydown", (e) => {
@@ -1821,9 +2187,34 @@ document.addEventListener("keydown", (e) => {
     return;
   }
   if (lb.hidden) return;
+  const t = e.target;
+  const typing = t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT");
   if (e.key === "Escape") {
     closeLightbox();
-  } else if (e.key === "ArrowLeft" && triageState.idx > 0) {
+    return;
+  }
+  if (typing) return;
+  if (auditState.lbIndex >= 0) {
+    if (e.key === "ArrowLeft" && auditState.lbIndex > 0) {
+      auditState.lbIndex -= 1;
+      renderAuditLightbox();
+      e.preventDefault();
+    } else if (e.key === "ArrowRight" && auditState.lbIndex < (auditState.viewSamples || []).length - 1) {
+      auditState.lbIndex += 1;
+      renderAuditLightbox();
+      e.preventDefault();
+    } else if (e.key === "x" || e.key === "X") {
+      const smp = (auditState.viewSamples || [])[auditState.lbIndex];
+      if (smp) submitAuditBatch([smp.sample_id], "DROP", "", { fromLightbox: true });
+      e.preventDefault();
+    } else if (e.key === "k" || e.key === "K") {
+      const smp = (auditState.viewSamples || [])[auditState.lbIndex];
+      if (smp) submitAuditBatch([smp.sample_id], "KEEP", "", { fromLightbox: true });
+      e.preventDefault();
+    }
+    return;
+  }
+  if (e.key === "ArrowLeft" && triageState.idx > 0) {
     triageState.idx -= 1;
     renderLightbox();
   } else if (e.key === "ArrowRight" && triageState.idx < triageState.list.length - 1) {

@@ -19,7 +19,9 @@ from ..audit.overrides import (
     OverrideError,
     load_overrides,
     remove_override,
+    remove_overrides,
     save_override,
+    save_overrides,
 )
 from ..dataset.yolo import read_yolo_label
 from ..evaluation.benchmark import pareto_frontier, results_from_json
@@ -548,20 +550,12 @@ def _box(coords: list[float | None]) -> list[float] | None:
     return [float(c) for c in coords]
 
 
-def audit_index(
-    config,
-    *,
-    status: str | None = None,
-    label: str | None = None,
-    limit: int = 50,
-    offset: int = 0,
-) -> dict:
-    limit = max(1, min(MAX_LIMIT, int(limit)))
-    offset = max(0, int(offset))
+def _audit_entries(config) -> dict:
     root = config.resolve(config.audit.output)
     entries: list[dict] = []
     labels: set[str] = set()
-    updated_at: str | None = None
+    reasons: set[str] = set()
+    updated_at: float | None = None
     if root.is_dir():
         for path in sorted(root.glob("*/decision.json")):
             entry = _parse_audit_decision(path)
@@ -570,6 +564,8 @@ def audit_index(
             entries.append(entry)
             if entry["frigate_label"]:
                 labels.add(entry["frigate_label"])
+            if entry["reason"]:
+                reasons.add(entry["reason"])
             mtime = path.stat().st_mtime
             if updated_at is None or mtime > updated_at:
                 updated_at = mtime
@@ -578,8 +574,38 @@ def audit_index(
         _apply_override_entry(e, overrides.get(e["sample_id"]))
         for e in entries
     ]
-    filtered = [e for e in entries if _audit_matches(e, status=status, label=label)]
+    return {
+        "root": root,
+        "entries": entries,
+        "labels": labels,
+        "reasons": reasons,
+        "updated_at": updated_at,
+    }
+
+
+def audit_index(
+    config,
+    *,
+    status: str | None = None,
+    label: str | None = None,
+    reason: str | None = None,
+    overridden: str | None = None,
+    limit: int = 50,
+    offset: int = 0,
+) -> dict:
+    limit = max(1, min(MAX_LIMIT, int(limit)))
+    offset = max(0, int(offset))
+    loaded = _audit_entries(config)
+    root = loaded["root"]
+    entries = loaded["entries"]
+    filtered = [
+        e for e in entries
+        if _audit_matches(
+            e, status=status, label=label, reason=reason, overridden=overridden,
+        )
+    ]
     stats = _audit_aggregate(entries, config)
+    updated_at = loaded["updated_at"]
     return {
         "root": str(root),
         "exists": root.is_dir(),
@@ -590,7 +616,8 @@ def audit_index(
             else None
         ),
         "stats": stats,
-        "labels": sorted(labels),
+        "labels": sorted(loaded["labels"]),
+        "reasons": sorted(loaded["reasons"]),
         "total": len(filtered),
         "limit": limit,
         "offset": offset,
@@ -598,6 +625,25 @@ def audit_index(
             _audit_sample_item(e, root) for e in filtered[offset : offset + limit]
         ],
     }
+
+
+def audit_ids(
+    config,
+    *,
+    status: str | None = None,
+    label: str | None = None,
+    reason: str | None = None,
+    overridden: str | None = None,
+) -> dict:
+    """Every sample id matching the filters, so a batch can span pages."""
+    loaded = _audit_entries(config)
+    ids = [
+        e["sample_id"] for e in loaded["entries"]
+        if _audit_matches(
+            e, status=status, label=label, reason=reason, overridden=overridden,
+        )
+    ]
+    return {"total": len(ids), "ids": ids}
 
 
 def audit_sample(config, sample_id: str) -> dict | None:
@@ -720,10 +766,23 @@ def _audit_source_extra(source: dict) -> dict:
     return extra
 
 
-def _audit_matches(entry: dict, *, status: str | None, label: str | None) -> bool:
-    return (not status or entry["status"] == status) and (
-        not label or entry["frigate_label"] == label
-    )
+def _audit_matches(
+    entry: dict,
+    *,
+    status: str | None,
+    label: str | None,
+    reason: str | None = None,
+    overridden: str | None = None,
+) -> bool:
+    if status and entry["status"] != status:
+        return False
+    if label and entry["frigate_label"] != label:
+        return False
+    if reason and (entry["reason"] or "") != reason:
+        return False
+    if overridden == "yes" and not entry.get("override"):
+        return False
+    return not (overridden == "no" and entry.get("override"))
 
 
 def _apply_override_entry(entry: dict, override: dict | None) -> dict:
@@ -749,6 +808,29 @@ def set_audit_override(config, sample_id: str, status: str, note: str = "") -> d
 
 def remove_audit_override(config, sample_id: str) -> bool:
     return remove_override(config.resolve(config.audit.output), sample_id)
+
+
+def set_audit_overrides(config, sample_ids: list[str], status: str, note: str = "") -> dict:
+    """Apply one verdict to many samples; unknown ids are rejected up front."""
+    root = config.resolve(config.audit.output)
+    known: list[str] = []
+    unknown: list[str] = []
+    for sample_id in dict.fromkeys(sample_ids or []):
+        if _audit_sample_dir(root, sample_id) is None:
+            unknown.append(sample_id)
+        else:
+            known.append(sample_id)
+    if unknown:
+        raise OverrideError("unknown audit sample: " + ", ".join(sorted(unknown)[:5]))
+    return {"root": str(root), "overrides": save_overrides(root, known, status, note)}
+
+
+def remove_audit_overrides(config, sample_ids: list[str]) -> dict:
+    return {
+        "removed": remove_overrides(
+            config.resolve(config.audit.output), sample_ids or [],
+        )
+    }
 
 
 def _audit_aggregate(entries: list[dict], config) -> dict:
@@ -844,7 +926,9 @@ def _export_count(config, group: str, subdir: str) -> int:
 
 def _audit_sample_item(entry: dict, root: Path) -> dict:
     sample_dir = root / entry["sample_id"]
-    return {
+    has_reconciliation = (sample_dir / "reconciliation.png").is_file()
+    source_extra = entry["source_extra"] or {}
+    item = {
         "sample_id": entry["sample_id"],
         "status": entry["status"],
         "reason": entry["reason"],
@@ -853,14 +937,22 @@ def _audit_sample_item(entry: dict, root: Path) -> dict:
         "training_label": entry["training_label"],
         "failing_conditions": entry["failing_conditions"],
         "source_extra": entry["source_extra"],
+        "camera": source_extra.get("camera"),
+        "timestamp": source_extra.get("timestamp"),
         "override": entry.get("override"),
         "pipeline_status": entry.get("pipeline_status"),
-        "has_reconciliation": (sample_dir / "reconciliation.png").is_file(),
+        "has_reconciliation": has_reconciliation,
         "has_mask": (sample_dir / "mask.png").is_file(),
+        "has_vlm": (sample_dir / "vlm.png").is_file(),
     }
+    if has_reconciliation:
+        item["thumb_url"] = f"/audit-images/{entry['sample_id']}/reconciliation/thumb"
+        item["image_url"] = f"/audit-images/{entry['sample_id']}/reconciliation"
+    return item
 
 
 __all__ = [
+    "audit_ids",
     "audit_image_path",
     "audit_index",
     "audit_overrides",
@@ -870,9 +962,11 @@ __all__ = [
     "deployments",
     "overview",
     "remove_audit_override",
+    "remove_audit_overrides",
     "sample_detail",
     "samples",
     "set_audit_override",
+    "set_audit_overrides",
     "training_index",
     "training_run",
 ]

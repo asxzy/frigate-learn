@@ -7,7 +7,7 @@ from pydantic import BaseModel, Field
 from ..audit.overrides import OverrideError
 from . import queries
 from .jobs import JobManager, JobRunningError
-from .serving import resolve_image, resolve_thumb
+from .serving import resolve_audit_thumb, resolve_image, resolve_thumb
 
 
 class JobRunRequest(BaseModel):
@@ -27,6 +27,16 @@ class AuditRunRequest(BaseModel):
 class AuditOverrideRequest(BaseModel):
     status: str
     note: str = ""
+
+
+class AuditOverrideBulkRequest(BaseModel):
+    sample_ids: list[str]
+    status: str
+    note: str = ""
+
+
+class AuditOverrideBulkDeleteRequest(BaseModel):
+    sample_ids: list[str]
 
 
 def register_routes(app: FastAPI) -> None:
@@ -54,11 +64,14 @@ def register_routes(app: FastAPI) -> None:
     def audit(
         status: str | None = None,
         label: str | None = None,
+        reason: str | None = None,
+        overridden: str | None = None,
         limit: int = 50,
         offset: int = 0,
     ) -> dict:
         return queries.audit_index(
-            config, status=status, label=label, limit=limit, offset=offset,
+            config, status=status, label=label, reason=reason,
+            overridden=overridden, limit=limit, offset=offset,
         )
 
     @app.get("/api/audit/overrides")
@@ -67,6 +80,35 @@ def register_routes(app: FastAPI) -> None:
             "root": str(config.resolve(config.audit.output)),
             "overrides": queries.audit_overrides(config),
         }
+
+    @app.get("/api/audit/ids")
+    def audit_ids(
+        status: str | None = None,
+        label: str | None = None,
+        reason: str | None = None,
+        overridden: str | None = None,
+    ) -> dict:
+        return queries.audit_ids(
+            config, status=status, label=label, reason=reason,
+            overridden=overridden,
+        )
+
+    @app.put("/api/audit/overrides")
+    def audit_overrides_put(body: AuditOverrideBulkRequest) -> dict:
+        try:
+            result = queries.set_audit_overrides(
+                config, body.sample_ids, body.status.strip().upper(), body.note,
+            )
+        except OverrideError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "updated": sorted(result["overrides"]),
+            "overrides": result["overrides"],
+        }
+
+    @app.post("/api/audit/overrides/remove")
+    def audit_overrides_remove(body: AuditOverrideBulkDeleteRequest) -> dict:
+        return queries.remove_audit_overrides(config, body.sample_ids)
 
     @app.put("/api/audit/overrides/{sample_id}")
     def audit_override_put(sample_id: str, body: AuditOverrideRequest) -> dict:
@@ -101,6 +143,18 @@ def register_routes(app: FastAPI) -> None:
         return Response(
             content=data,
             media_type="image/png",
+            headers={"Content-Length": str(len(data))},
+        )
+
+    @app.get("/audit-images/{sample_id}/{kind}/thumb", response_model=None)
+    def audit_image_thumb(sample_id: str, kind: str):
+        path = resolve_audit_thumb(config, sample_id, kind)
+        if path is None:
+            return JSONResponse({"error": "not found"}, status_code=404)
+        data = path.read_bytes()
+        return Response(
+            content=data,
+            media_type="image/jpeg",
             headers={"Content-Length": str(len(data))},
         )
 
