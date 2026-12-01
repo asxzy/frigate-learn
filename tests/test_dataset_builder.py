@@ -1153,3 +1153,65 @@ class TestSplitsNeverLeakASession:
             splits.setdefault(str(session), set()).add(record["split"])
         leaking = {s: v for s, v in splits.items() if len(v) > 1}
         assert not leaking, leaking
+
+
+def _seed_false_positive(config, db, sample_id="fp1"):
+    img_dir = config.images_dir() / "20260901" / "camera2"
+    img_dir.mkdir(parents=True, exist_ok=True)
+    img = img_dir / f"{sample_id}.jpg"
+    Image.new("RGB", (320, 320), (10, 10, 10)).save(img)
+    with db.session() as s:
+        s.add(
+            Sample(
+                id=sample_id, camera="camera2", timestamp=300.0, event_id="e3",
+                frame_index=0, image_path=str(img), status="collected",
+                image_domain="detector_region", source="frigate_fp",
+                frigate_label="cat", created_at=utcnow(),
+            )
+        )
+        s.commit()
+
+
+def _write_decision(config, sample_id, status, conditions=()):
+    import json as _json
+
+    root = config.resolve(config.audit.output) / sample_id
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "decision.json").write_text(
+        _json.dumps({"decision": {"status": status, "failing_conditions": list(conditions)}}),
+        encoding="utf-8",
+    )
+
+
+def test_operator_marked_false_positive_the_audit_keeps_is_not_a_negative(config, db, tmp_path):
+    """A reviewed KEEP outranks the operator's earlier false-positive mark.
+
+    The background pass emits `frigate_fp` rows without consulting the audit,
+    so a mark the audit later overturned (the crop did hold a cat) was emitted
+    as an empty-label image -- teaching the detector that a real object is
+    background. The mark records what someone believed at the time; the audit
+    records what the reader saw.
+    """
+    _seed_sample(config, db, "s1")
+    _seed_false_positive(config, db, "fp1")
+    _write_decision(config, "fp1", "KEEP")
+
+    summary = DatasetBuilder(config, db).build("v001", background_ratio=1.0)
+
+    assert summary.background_negatives == 0
+    root = config.datasets_dir() / "v001"
+    assert not (root / "images" / "train" / "fp1.jpg").exists()
+
+
+def test_operator_mark_the_audit_confirms_still_becomes_a_negative(config, db, tmp_path):
+    """The suppression must be targeted: a confirmed DROP still trains as background."""
+    _seed_sample(config, db, "s1")
+    _seed_false_positive(config, db, "fp2")
+    _write_decision(config, "fp2", "DROP", conditions=["object_present"])
+
+    summary = DatasetBuilder(config, db).build("v001", background_ratio=1.0)
+
+    assert summary.background_negatives == 1
+    root = config.datasets_dir() / "v001"
+    assert (root / "images" / "train" / "fp2.jpg").is_file()
+    assert (root / "labels" / "train" / "fp2.txt").read_text().strip() == ""

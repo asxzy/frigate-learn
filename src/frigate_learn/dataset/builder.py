@@ -675,6 +675,12 @@ class DatasetBuilder:
         """
         if not rows:
             return
+        rows = [
+            s for s in rows
+            if not _audit_kept(self._audit_dir(), s)
+        ]
+        if not rows:
+            return
         positives = summary.images_written
         cap = int(max(0.0, background_ratio) * positives) if positives else 0
         threshold = self.config.collection.phash_threshold
@@ -919,6 +925,19 @@ def _audit_decision(audit_dir: Path, sample) -> dict | None:
     if decision is None:
         return None
     return decision.get("decision") or decision
+
+
+def _audit_kept(audit_dir: Path, sample) -> bool:
+    """True when the audit reviewed this sample and kept it.
+
+    The background pass emits ``frigate_fp`` rows without consulting the audit,
+    so a mark the reader later overturned was written as an empty-label image,
+    teaching the detector that a real object is background. A KEEP is a
+    reviewed statement about the pixels; the mark is only what someone believed
+    before the crop was read, so the review wins.
+    """
+    entry = _audit_decision(audit_dir, sample)
+    return bool(entry) and entry.get("status") == "KEEP"
 
 
 def _is_hard_negative_entry(entry) -> bool:
