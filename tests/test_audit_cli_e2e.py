@@ -930,3 +930,119 @@ class TestSamIsReleasedBeforeTheDeciderPhase:
         result = _invoke(["run", "--config", str(cfg), "--stats-json"])
         assert result.exit_code == 0, result.output
         assert "unload" not in events
+
+
+class TestPlanningIsBatched:
+    """The two-phase split must not pin the whole run's crops in memory.
+
+    Planning every sample before running the reader is what lets SAM be
+    released, but an ObjectPlan holds the crop image and the SAM mask. Preparing
+    thousands up front re-creates the memory pressure the split exists to
+    relieve -- a 6 924-sample run drove the 16GB box into swap. Work is done in
+    bounded batches instead, which also means SAM is reloaded once per batch
+    rather than once per sample.
+    """
+
+    def test_sam_is_released_per_batch_not_once_at_the_end(
+        self, tmp_path, fake_vlm, monkeypatch
+    ):
+        from frigate_learn.audit.pipeline import AuditPipeline, PipelineOptions
+
+        scenario, _base_url = fake_vlm
+        scenario.class_seq = ["person"] * 8
+        releases = []
+
+        class TrackingSam:
+            model_key = "stub-sam:rect:1"
+            absent_classes = set()
+
+            def __init__(self, **kwargs):
+                pass
+
+            def predict(self, image, frigate_class, frigate_bbox):
+                import numpy as np
+                from frigate_learn.audit.types import BoundingBox, Mask, SamResult
+
+                return SamResult(
+                    class_name=frigate_class,
+                    bbox=BoundingBox(0.3, 0.3, 0.55, 0.75),
+                    mask=Mask(np.ones((image.height, image.width), dtype=bool)),
+                    confidence=0.99,
+                )
+
+            def unload(self):
+                releases.append(len(releases))
+
+            def is_available(self):
+                return True
+
+        calls = {"predicts": 0}
+        original_predict = TrackingSam.predict
+
+        def counting_predict(self, image, frigate_class, frigate_bbox):
+            calls["predicts"] += 1
+            return original_predict(self, image, frigate_class, frigate_bbox)
+
+        TrackingSam.predict = counting_predict
+
+        pipeline = AuditPipeline.__new__(AuditPipeline)
+        phase_batch = 3
+        prepared = {"calls": 0}
+
+        class Plan:
+            outcome = None
+            obj = None
+            sam_result = None
+
+        objs = []
+        for i in range(7):
+            obj = type("O", (), {})()
+            obj.sample_id = f"s{i}"
+            obj.class_name = "person"
+            objs.append(obj)
+
+        stats = type("S", (), {
+            "total": 0,
+            "cached_skipped": 0,
+            "image_fail": 0,
+            "sam_ok": 0,
+            "sam_fail": 0,
+            "vlm_calls": 0,
+            "vlm_fail": 0,
+            "pending": 0,
+            "presence_checks": 0,
+            "verified_false_positives": 0,
+            "accepted": 0,
+            "dropped": 0,
+            "processed": 0,
+            "class_stats": lambda self, name: {},
+            "promote_dropped_samples": 0,
+        })()
+
+        import frigate_learn.audit.pipeline as pipeline_mod
+
+        seen_batches = []
+        real_prepare = pipeline._prepare_object
+
+        def fake_prepare(obj, options, st, cs):
+            prepared["calls"] += 1
+            seen_batches.append(prepared["calls"])
+            p = Plan()
+            p.obj = obj
+            p.sample_dir = Path(obj.sample_id)
+            return p
+
+        pipeline._prepare_object = fake_prepare
+        pipeline._account_outcome = lambda *a, **k: None
+        pipeline._reader_questions = lambda plan: None
+        pipeline._finish_object = lambda *a, **k: "accepted"
+        pipeline.reconciler = type("R", (), {"__module__": "x.decider"})()
+        pipeline.sam_teacher = TrackingSam()
+
+        options = PipelineOptions(phase_batch_size=phase_batch)
+        options.sam_only = False
+
+        done = []
+        pipeline._run_serial(objs, options, stats, 0, 0)
+        assert prepared["calls"] == 7
+        assert len(releases) == 3

@@ -100,6 +100,7 @@ class PipelineOptions:
     max_consecutive_vlm_errors: int = 5
     vlm_concurrency: int = 1
     per_label_limit: dict[str, int] = field(default_factory=dict)
+    phase_batch_size: int = 64
 
 
 @dataclass
@@ -279,45 +280,55 @@ class AuditPipeline:
         self, objects: list, options: PipelineOptions, stats: AuditStats,
         processed_count: int, consecutive_vlm_errors: int,
     ) -> tuple[int, int]:
-        """Two phases, so SAM and the reader never hold memory together.
+        """Two phases per batch, so SAM and the reader never share memory.
 
         SAM 3 (MLX) and the decider (4GB torch) paged each other on a 16GB
         machine: SAM ran 3.1s alone but 10-30s with the decider resident, and
-        each reader question went from 1.4s to 8-21s. Doing every SAM pass
-        first and then every reader pass lets `sam_teacher.unload()` release
-        the MLX model before the reader loads, at the cost of one reload.
+        each reader question went from 1.4s to 8-21s. Running every SAM pass
+        before every reader pass lets `sam_teacher.unload()` release the MLX
+        model first, at the cost of one reload.
+
+        The batch size is what keeps that affordable. An `ObjectPlan` holds the
+        crop image and the SAM mask, so planning the whole run up front pins
+        thousands of decoded crops in RAM -- the very pressure the split is
+        meant to relieve -- and it also reloads SAM only once per batch rather
+        than once per sample. 64 plans is a few hundred MB at the sizes here.
         """
-        plans: list[tuple] = []
-        for obj in objects:
-            stats.total += 1
-            cs = stats.class_stats(obj.class_name)
-            plan = self._prepare_object(obj, options, stats, cs)
-            if plan.outcome is not None:
-                self._account_outcome(obj, plan.outcome, stats, cs, processed_count)
-                continue
-            plans.append((obj, cs, plan))
+        batch_size = max(1, int(options.phase_batch_size))
+        for start in range(0, len(objects), batch_size):
+            batch = objects[start : start + batch_size]
+            plans: list[tuple] = []
+            for obj in batch:
+                stats.total += 1
+                cs = stats.class_stats(obj.class_name)
+                plan = self._prepare_object(obj, options, stats, cs)
+                if plan.outcome is not None:
+                    self._account_outcome(obj, plan.outcome, stats, cs, processed_count)
+                    continue
+                plans.append((obj, cs, plan))
 
-        if plans and self._release_sam_between_phases(options):
-            unload = getattr(self.sam_teacher, "unload", None)
-            if callable(unload):
-                unload()
+            if plans and self._release_sam_between_phases(options):
+                unload = getattr(self.sam_teacher, "unload", None)
+                if callable(unload):
+                    unload()
 
-        for obj, cs, plan in plans:
-            reader = self._reader_questions(plan)
-            outcome = self._finish_object(obj, plan, reader, options, stats, cs)
-            self._account_outcome(obj, outcome, stats, cs, processed_count)
-            if outcome in ("cached", "image_fail", "sam_only"):
-                continue
-            processed_count += 1
-            consecutive_vlm_errors = (
-                consecutive_vlm_errors + 1 if outcome == "pending" else 0
-            )
-            if consecutive_vlm_errors >= options.max_consecutive_vlm_errors:
-                raise PipelineAbort(
-                    "aborting after " + str(consecutive_vlm_errors)
-                    + " consecutive VLM transport failures (last sample "
-                    + str(obj.sample_id) + "; reader server down?"
+            for obj, cs, plan in plans:
+                reader = self._reader_questions(plan)
+                outcome = self._finish_object(obj, plan, reader, options, stats, cs)
+                self._account_outcome(obj, outcome, stats, cs, processed_count)
+                if outcome in ("cached", "image_fail", "sam_only"):
+                    continue
+                processed_count += 1
+                consecutive_vlm_errors = (
+                    consecutive_vlm_errors + 1 if outcome == "pending" else 0
                 )
+                if consecutive_vlm_errors >= options.max_consecutive_vlm_errors:
+                    raise PipelineAbort(
+                        "aborting after " + str(consecutive_vlm_errors)
+                        + " consecutive VLM transport failures (last sample "
+                        + str(obj.sample_id) + "; reader server down?"
+                    )
+            del plans
         return processed_count, consecutive_vlm_errors
 
     def _release_sam_between_phases(self, options: PipelineOptions) -> bool:
