@@ -864,3 +864,48 @@ def test_collect_record_job_false_records_no_job(config, db):
     with db.session() as s:
         count = s.execute(text("SELECT COUNT(*) FROM jobs")).scalar()
     assert count == 0
+
+def test_local_false_positive_marks_an_event_as_a_negative(config, db):
+    """Frigate's own false-positive endpoint requires a Frigate+ key.
+
+    On 2026-11-30 `PUT /api/events/{id}/false_positive` answered
+    `{"success": false, "message": "PLUS_API_KEY environment variable is not
+    set"}` for every body shape, so an operator on the free build has no way to
+    tell the collector that an event was wrong. The model's worst failure of
+    that night -- `cat: 0.988` on camera2's empty food bowl, a stationary
+    detection lasting 130s -- therefore could not enter training as a negative,
+    even though the region canvas that produced it is exactly the image the
+    next run needs to see labelled empty.
+
+    Marking is local: it records the operator's verdict in this database and
+    never calls Frigate. The next `collect` for that event stores it with
+    ``source="frigate_fp"`` and the builder emits it as an empty-label train
+    image.
+    """
+    from frigate_learn.collection.collector import Collector
+
+    collector = Collector(config, db, client=FakeFrigate(reviews_raw=[], events_raw={}))
+    assert collector.mark_false_positive("evt-1", camera="camera2", label="cat") is True
+    assert collector.is_false_positive("evt-1") is True
+    assert collector.is_false_positive("evt-2") is False
+    assert collector.mark_false_positive("evt-1", camera="camera2", label="cat") is False
+
+
+def test_a_locally_marked_event_collects_as_a_negative(config, db):
+    """The mark must survive the whole path: collect -> source -> no label."""
+    from frigate_learn.collection.collector import Collector
+
+    config.collection.region_crop = True
+    event = _event("e1", "cat_cam", "cat", 200)
+    fake = FakeFrigate(
+        reviews_raw=[_review("r1", "cat_cam", 200, ["e1"])],
+        events_raw={"e1": event},
+        frame_sizes={"cat_cam": (1280, 720)},
+    )
+    collector = Collector(config, db, client=fake)
+    collector.mark_false_positive("e1", camera="cat_cam", label="cat")
+    collector.collect(from_ts=0)
+    with db.session() as s:
+        row = s.query(Sample).one()
+    assert row.source == "frigate_fp"
+    assert row.frigate_label == "cat"

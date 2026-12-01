@@ -33,7 +33,7 @@ def test_migrations_idempotent(db):
 
 def test_applied_and_pending(db):
     applied = db.applied_migrations()
-    assert len(applied) == 7
+    assert len(applied) == 8
     assert applied == [
         "0001_initial.sql",
         "0002_multiframe_phash.sql",
@@ -42,8 +42,9 @@ def test_applied_and_pending(db):
         "0005_drop_review.sql",
         "0006_drop_quality.sql",
         "0007_detector_region.sql",
+        "0008_false_positive_marks.sql",
     ]
-    assert db.schema_version() == 7
+    assert db.schema_version() == 8
 
 
 def test_0006_drops_quality_column(db):

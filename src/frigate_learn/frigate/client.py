@@ -457,6 +457,26 @@ class FrigateClient:
             timeout=self.timeout,
         )
 
+    def download_live_region_frame(
+        self,
+        camera: str,
+        output_path: Any,
+        height: int | None = None,
+        lag_seconds: float = 40.0,
+    ) -> str:
+        """Download the newest recorded frame for ``camera``.
+
+        The detector's live input has no event attached, so there is no event id
+        to ask for. Recordings are the only event-free frame source (see
+        snapshots.py) and Frigate writes them in segments, so the newest
+        servable frame sits ``lag_seconds`` behind now: asking for the current
+        second answers 404.
+        """
+        frame_time = time.time() - max(0.0, lag_seconds)
+        return self.download_recording_snapshot(
+            camera, frame_time, output_path, height=height
+        )
+
     def download_event_snapshot(self, event_id: str, output_path: Any) -> str:
         """Download the annotated snapshot for an event (debug only)."""
         return self._download(

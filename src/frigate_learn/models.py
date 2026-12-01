@@ -113,6 +113,16 @@ class DiscoveryWindow(Base):
     created_at: Mapped[str] = mapped_column(Text, nullable=False, default=utcnow)
 
 
+class FalsePositiveMark(Base):
+    __tablename__ = "false_positive_marks"
+
+    event_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    camera: Mapped[str | None] = mapped_column(Text, nullable=True)
+    label: Mapped[str | None] = mapped_column(Text, nullable=True)
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[str] = mapped_column(Text, nullable=False, default=utcnow)
+
+
 class Deployment(Base):
     __tablename__ = "deployments"
 
@@ -136,6 +146,7 @@ __all__ = [
     "Job",
     "CollectionFailure",
     "DiscoveryWindow",
+    "FalsePositiveMark",
     "Deployment",
     "utcnow",
 ]

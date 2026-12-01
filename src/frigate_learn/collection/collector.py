@@ -41,7 +41,7 @@ from ..frigate.region import (
 )
 from ..frigate.reviews import extract_event_ids
 from ..logutil import debug, error, info, warning
-from ..models import Annotation, CollectionFailure, Job, Sample, utcnow
+from ..models import Annotation, CollectionFailure, FalsePositiveMark, Job, Sample, utcnow
 from .dedup import dhash_file, hamming_distance
 from .sampling import sample_timestamps
 
@@ -161,6 +161,54 @@ class Collector:
         return summary
 
     # --- stages -----------------------------------------------------------
+
+    def mark_false_positive(
+        self,
+        event_id: str,
+        *,
+        camera: str | None = None,
+        label: str | None = None,
+        notes: str | None = None,
+    ) -> bool:
+        """Record that an event's detection was wrong. Returns False if known.
+
+        Frigate's own endpoint is a Frigate+ feature (see migration 0008), so the
+        verdict is kept here and applied by :meth:`_is_false_positive` when the
+        event is next collected. Marking is idempotent: a repeat returns False
+        and leaves the original note alone.
+        """
+        self.db.migrate()
+        with self.db.session() as session:
+            existing = session.get(FalsePositiveMark, event_id)
+            if existing is not None:
+                return False
+            session.add(
+                FalsePositiveMark(
+                    event_id=event_id,
+                    camera=camera,
+                    label=label,
+                    notes=notes,
+                    created_at=utcnow(),
+                )
+            )
+            session.commit()
+        return True
+
+    def is_false_positive(self, event_id: str) -> bool:
+        self.db.migrate()
+        with self.db.session() as session:
+            return session.get(FalsePositiveMark, event_id) is not None
+
+    def _is_false_positive(self, event) -> bool:
+        """Frigate's verdict when the API supplies one, else the local mark.
+
+        A Frigate+ install still reports ``false_positive`` on the event itself,
+        and that verdict is authoritative; the local table only fills the gap the
+        free build leaves.
+        """
+        if getattr(event, "false_positive", False):
+            return True
+        return self.is_false_positive(event.id)
 
     def _fetch_reviews(
         self,
@@ -517,7 +565,7 @@ class Collector:
                 # a region crop that *looked* like the class and is not: an
                 # exact-domain negative, kept with its metadata so the audit and
                 # the gallery still show what the detector called.
-                false_positive = bool(getattr(event, "false_positive", False))
+                false_positive = self._is_false_positive(event)
                 sample = Sample(
                     id=sample_id,
                     camera=event.camera,
@@ -696,7 +744,7 @@ class Collector:
                     debug("phash failed", event_id=event.id, error=str(exc))
 
             box = self._region_box(event, region, frame_w, frame_h)
-            false_positive = bool(getattr(event, "false_positive", False))
+            false_positive = self._is_false_positive(event)
             sample = Sample(
                 id=sample_id,
                 camera=event.camera,

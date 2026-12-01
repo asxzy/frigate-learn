@@ -12,6 +12,7 @@ import hashlib
 from typing import Iterable
 
 VALID_SPLITS = ["train", "val", "test"]
+DEFAULT_RATIOS = {"train": 0.8, "val": 0.1, "test": 0.1}
 
 
 def _bucket(sample_id: str, seed: str) -> int:
@@ -26,7 +27,7 @@ def assign_split(
 ) -> str:
     """Assign a sample to ``train|val|test`` deterministically."""
     if ratios is None:
-        ratios = {"train": 0.8, "val": 0.1, "test": 0.1}
+        ratios = dict(DEFAULT_RATIOS)
     total = sum(ratios.values())
     if total <= 0:
         raise ValueError("ratios must sum to a positive number")
@@ -56,7 +57,7 @@ def make_splits(
     pass ``flatten=True`` for fully deterministic (hash-sorted) output.
     """
     if ratios is None:
-        ratios = {"train": 0.8, "val": 0.1, "test": 0.1}
+        ratios = dict(DEFAULT_RATIOS)
     ids = list(sample_ids)
     if flatten:
         ids.sort(key=lambda s: (assign_split(s, ratios, seed), s))
@@ -66,4 +67,4 @@ def make_splits(
     return {k: v for k, v in result.items() if v}
 
 
-__all__ = ["assign_split", "make_splits", "VALID_SPLITS"]
+__all__ = ["DEFAULT_RATIOS", "assign_split", "make_splits", "VALID_SPLITS"]

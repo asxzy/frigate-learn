@@ -70,6 +70,12 @@ BOX_WINDOW_SECONDS = 2.0
 MODEL_SIDE = 300
 
 MIN_TILE_SIDE = 32
+# A label counts as present above this probability. The label-aware reader
+# separates cleanly on this deployment: on camera2's empty bowl frame (the
+# 0.988 `cat` false positive) every tracked class scored <=0.045, while a real
+# cat crop scores >0.9. 0.5 keeps a genuine object from being labelled empty
+# without rejecting a bowl, planter, or railing that merely looks like matter.
+PRESENCE_THRESHOLD = 0.5
 # upper bound on the tile stride in pixels, so a large side cannot coarsen it
 MAX_STRIDE = 160
 
@@ -559,13 +565,40 @@ class BackgroundMiner:
         probe.parent.mkdir(parents=True, exist_ok=True)
         try:
             image.save(probe, quality=92)
-            verdict = reconciler.presence(str(probe))
-            return not bool(getattr(verdict, "object_present", False))
+            verdict = self._read_emptiness(reconciler, str(probe))
+            return not bool(verdict)
         except Exception as exc:
             warning("background presence check failed", error=str(exc))
             return True
         finally:
             probe.unlink(missing_ok=True)
+
+    def _read_emptiness(self, reconciler, path: str) -> bool:
+        """True when the tile holds no object the detector is trained to find.
+
+        A tile is a negative for *the classes in the label space*, not for
+        matter in general. The label-free question ("is any object present?")
+        answers yes for a food bowl, a planter, or a railing, and on 2026-11-30
+        that kept camera2 -- the camera whose empty bowl was the deployed
+        model's worst false positive -- at 1 background tile against deck's 179.
+
+        So when the mined classes are known, ask each of them directly; a tile is
+        empty only if the reader rejects every one. The label-free question stays
+        as the fallback for a reader without ``agree`` and for a run with no
+        configured classes, where "empty" can only mean "nothing at all".
+        """
+        classes = [c for c in (self.config.classes or []) if c]
+        batch = getattr(reconciler, "labels_present", None)
+        if classes and batch is not None:
+            return any(p >= PRESENCE_THRESHOLD for p in batch(path, classes).values())
+        ask = getattr(reconciler, "agree", None)
+        if not classes or ask is None:
+            return bool(getattr(reconciler.presence(path), "object_present", False))
+        for label in classes:
+            verdict = ask(path, label)
+            if bool(getattr(verdict, "label_agrees", False)):
+                return True
+        return False
 
     def _presence_reader(self):
         if self._reconciler is None:

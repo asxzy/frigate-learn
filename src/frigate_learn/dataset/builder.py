@@ -53,18 +53,20 @@ trained-on padding.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 from ..classes import coco_index
 from ..collection.dedup import dhash_file, hamming_distance
 from ..config import AppConfig
 from ..db import Database
 from ..logutil import info
-from ..models import Sample
+from ..models import Annotation, Sample
 from .manifest import append_record, iter_manifest
 from .padding import (
     TRAIN_POOL,
@@ -72,7 +74,7 @@ from .padding import (
     padding_negatives,
     padding_pool,
 )
-from .splits import VALID_SPLITS, assign_split
+from .splits import DEFAULT_RATIOS, VALID_SPLITS, assign_split
 from .yolo import YoloLine, bbox_to_yolo, write_yolo_label
 
 SPLIT_SEED = "frigate-learn-v1"
@@ -101,9 +103,171 @@ class BuildSummary:
     skipped_class: int = 0
     skipped_cap: int = 0
     skipped_dup: int = 0
+    skipped_full_crop: int = 0
+    skipped_teacher_veto: int = 0
+    full_crop_trimmed: int = 0
     verified: int = 0
     split_counts: dict[str, int] = field(default_factory=dict)
     image_domain: str | None = None
+
+
+# A box covering this much of its crop cannot say *where* the object is; above
+# the full-crop guard it is the band a hallucination lands in when Frigate clips
+# a frame-filling region box. Only these are worth the teacher's opinion.
+LARGE_BOX_AREA = 0.80
+
+
+def _covers_most_of_crop(ann: Annotation) -> bool:
+    """True when the box covers most of its crop -- the poison signature.
+
+    This is the band the area guard does *not* drop: a box at 90-98% of the crop
+    is still plausible geometry (a close-up animal), but it is also what a
+    hallucination looks like when Frigate clips a frame-filling region box. Only
+    these are worth the teacher's opinion; asking it about every normal box
+    would cost an inference per image and change nothing.
+    """
+    if ann.x1 is None or ann.y1 is None or ann.x2 is None or ann.y2 is None:
+        return False
+    width = max(0.0, ann.x2 - ann.x1)
+    height = max(0.0, ann.y2 - ann.y1)
+    return width * height >= LARGE_BOX_AREA
+
+
+def _teacher_supports_label(image_path: str, label: str) -> bool:
+    """Does the pretrained teacher reproduce ``label`` on this crop?
+
+    Area cannot decide a label. v022s held eight `cat` boxes above 90% of the
+    crop and they split cleanly: two are genuine close-up cats, two are a food
+    bowl and a porch at sunset with no cat in frame. The pretrained teacher
+    separates them without ambiguity on the same crops -- none for the bowl and
+    the porch, 0.37-0.87 for the real cats -- so it is the reference for what a
+    class looks like, not merely a distillation target.
+
+    Fails open. A missing checkpoint, a missing image, or an unavailable
+    ultralytics install returns True: this is a veto on evidence, and a build
+    must not silently discard the whole dataset because a model could not be
+    loaded. The area guard still applies in that case.
+    """
+    weights = _teacher_weights()
+    if weights is None:
+        return True
+    try:
+        from ultralytics import YOLO
+
+        model = _teacher_model(weights)
+        result = model.predict(image_path, imgsz=320, conf=0.05, verbose=False)[0]
+        for box in result.boxes:
+            if result.names[int(box.cls)] == label:
+                return True
+        return False
+    except Exception:
+        return True
+
+
+_TEACHER_CACHE: dict[str, Any] = {}
+
+
+def _teacher_model(weights: str):
+    model = _TEACHER_CACHE.get(weights)
+    if model is None:
+        from ultralytics import YOLO
+
+        model = YOLO(weights)
+        _TEACHER_CACHE[weights] = model
+    return model
+
+
+def _teacher_weights() -> str | None:
+    """The pretrained checkpoint used as the reference teacher.
+
+    ``yolov8s.pt`` is the deployment's documented teacher and the file the
+    distillation run already loads. It must be the *pretrained* model: a
+    previous run's checkpoint would ratify its own mistakes.
+    """
+    for candidate in ("yolov8s.pt",):
+        if Path(candidate).is_file():
+            return candidate
+    return None
+
+
+# A session is the unit a split must not cut. Crops of one event, and events
+# minutes apart on one camera, are near-duplicates: putting them on both sides
+# of a split makes val measure memorisation. Six hours is coarse enough that
+# unrelated activity is not forced together and fine enough to catch the case
+# that matters.
+SESSION_BUCKET_SECONDS = 6 * 3600
+
+
+def _session_key(sample: Sample) -> str:
+    """Session identity for a sample, or a per-sample key when unknown."""
+    camera = sample.camera
+    timestamp = sample.timestamp
+    if camera and timestamp is not None:
+        return f"{camera}@{int(float(timestamp) // SESSION_BUCKET_SECONDS)}"
+    return f"orphan@{sample.id}"
+
+
+def _session_split_assignment(rows, seed: str) -> dict[str, str]:
+    """Assign whole sessions to splits, so no session straddles two of them.
+
+    Splits are still deterministic and ratio-preserving: sessions are ordered by
+    a stable hash of their key and each is placed in the split furthest below
+    its target count. Ordering by hash rather than by size keeps the result
+    independent of the database's row order.
+
+    Negatives are forced to train by the emitter regardless, so their sessions
+    are left out of the balancing here; including them would let a camera that
+    mines many background tiles pull its own sessions around.
+    """
+    grouped: dict[str, int] = {}
+    for sample in rows:
+        if sample.source in NEGATIVE_SOURCES:
+            continue
+        key = _session_key(sample)
+        grouped[key] = grouped.get(key, 0) + 1
+    if not grouped:
+        return {}
+    total = sum(grouped.values())
+    targets = {split: DEFAULT_RATIOS[split] * total for split in VALID_SPLITS}
+    filled = {split: 0 for split in VALID_SPLITS}
+    assignment: dict[str, str] = {}
+    for key in sorted(grouped, key=lambda k: _session_bucket(k, seed)):
+        best = max(
+            VALID_SPLITS,
+            key=lambda s: (targets[s] - filled[s]) / max(targets[s], 1.0),
+        )
+        assignment[key] = best
+        filled[best] += grouped[key]
+    return assignment
+
+
+def _session_bucket(key: str, seed: str) -> int:
+    return int.from_bytes(hashlib.sha256(f"{seed}:{key}".encode("utf-8")).digest()[:8], "big")
+
+
+def _fills_whole_crop(ann: Annotation) -> bool:
+    """True when the box covers essentially its entire crop.
+
+    A box that fills the image cannot teach a detector *where* the object is;
+    it teaches "everything in this crop is this class". On 2026-11-30 the
+    deployed model answered `cat` at 0.988 on an empty food bowl, and the cause
+    was here rather than in the optimiser: 12 of 148 `cat` labels in v022s
+    covered 92-100% of the crop (against 0.3% of `person` and 0% of
+    `car`/`dog`), and two of those crops -- a snowy yard and a porch at
+    sunset -- contain no cat at all. Frigate records the whole region as the
+    box when its own detection filled the region, so a detector hallucination
+    became a full-frame annotation.
+
+    The cutoff is deliberately high. A close-up animal legitimately fills its
+    crop, and Frigate clips boxes to the region, so a tight box that merely
+    overflows (say 95% of the crop) is still real geometry. At >=98% the box
+    has stopped describing an object and is describing the crop itself.
+    """
+    if ann.x1 is None or ann.y1 is None or ann.x2 is None or ann.y2 is None:
+        return False
+    width = max(0.0, ann.x2 - ann.x1)
+    height = max(0.0, ann.y2 - ann.y1)
+    return width * height >= 0.98
 
 
 def _require_one_domain(rows, allow_mixed: bool) -> str | None:
@@ -216,6 +380,7 @@ class DatasetBuilder:
         dup_threshold = self.config.collection.phash_threshold
 
         rows = self._query_samples(cameras, labels, since, audited_only=audited_only)
+        session_splits = _session_split_assignment(rows, split_seed)
         summary.total = len(rows)
         summary.image_domain = _require_one_domain(rows, allow_mixed_domain)
 
@@ -274,6 +439,25 @@ class DatasetBuilder:
                 summary.skipped_class += 1
                 continue
 
+            overflowing = [a for a in boxed if _fills_whole_crop(a)]
+            boxed = [a for a in boxed if not _fills_whole_crop(a)]
+            if not boxed:
+                summary.skipped_full_crop += 1
+                continue
+            if overflowing:
+                summary.full_crop_trimmed += len(overflowing)
+
+            image_file = Path(sample.image_path) if sample.image_path else None
+            suspicious = [a for a in boxed if _covers_most_of_crop(a)]
+            if suspicious and image_file is not None and image_file.is_file():
+                supported = [
+                    a for a in boxed if _teacher_supports_label(str(image_file), a.label)
+                ]
+                if not supported:
+                    summary.skipped_teacher_veto += 1
+                    continue
+                boxed = supported
+
             if audited_only and _is_near_duplicate(
                 sample, boxed, emitted_hashes, dup_threshold,
             ):
@@ -299,7 +483,7 @@ class DatasetBuilder:
                 continue
 
             ext = source_path.suffix.lower() or ".jpg"
-            split = assign_split(sample.id, seed=split_seed)
+            split = session_splits.get(_session_key(sample), assign_split(sample.id, seed=split_seed))
             image_dst = images_dir / split / f"{sample.id}{ext}"
             try:
                 shutil.copy2(source_path, image_dst)
@@ -392,6 +576,9 @@ class DatasetBuilder:
                 "skipped_class": summary.skipped_class,
                 "skipped_cap": summary.skipped_cap,
                 "skipped_dup": summary.skipped_dup,
+                "skipped_full_crop": summary.skipped_full_crop,
+                "skipped_teacher_veto": summary.skipped_teacher_veto,
+                "full_crop_trimmed": summary.full_crop_trimmed,
                 "split_counts": summary.split_counts,
                 "verified": summary.verified,
                 "image_domain": summary.image_domain,
@@ -412,6 +599,8 @@ class DatasetBuilder:
             skipped_class=summary.skipped_class,
             skipped_cap=summary.skipped_cap,
             skipped_dup=summary.skipped_dup,
+            skipped_full_crop=summary.skipped_full_crop,
+            skipped_teacher_veto=summary.skipped_teacher_veto,
         )
         return summary
 
@@ -490,7 +679,16 @@ class DatasetBuilder:
         cap = int(max(0.0, background_ratio) * positives) if positives else 0
         threshold = self.config.collection.phash_threshold
         emitted_hashes: dict[str, list[str]] = {}
-        for sample in sorted(rows, key=lambda s: (s.camera, s.timestamp, s.id)):
+        # An operator-confirmed false positive outranks a mined tile: it records
+        # the exact input that produced a known wrong answer, while a tile only
+        # says the frame held no event. When the cap binds, spend it on the
+        # confirmed failure first -- otherwise a busy camera's mined tiles can
+        # starve the one negative training actually has to correct.
+        ordered = sorted(
+            rows,
+            key=lambda s: (s.source != "frigate_fp", s.camera, s.timestamp, s.id),
+        )
+        for sample in ordered:
             if cap <= 0:
                 summary.skipped_cap += 1
                 continue

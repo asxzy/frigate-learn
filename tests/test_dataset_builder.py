@@ -862,3 +862,294 @@ def test_builder_mixed_domain_override_is_explicit(config, db):
     )
     assert summary.images_written >= 1
     assert summary.image_domain is None  # an override cannot claim one domain
+
+class TestFullCropLabelsAreNotTrainingTruth:
+    """A box covering the whole crop cannot tell the model where the object is.
+
+    On 2026-11-30 the deployed yolo11l answered `cat` at 0.988 on camera2's
+    empty food bowl. The cause was in the data, not the optimiser: 12 of 148
+    `cat` labels in v022s covered 92-100% of the crop (vs 0.3% of `person`,
+    0% of `car`/`dog`), and two of those images -- a snowy yard (`back_west`)
+    and a porch at sunset (`back`) -- contain no cat at all. Frigate's event
+    box is the whole region when its own detector box filled the region, so
+    the builder turned a detector hallucination into a full-frame annotation.
+
+    A tight but overflowing box is fine: Frigate clips to the region and a
+    close-up cat legitimately fills its crop. A box at >=98% of the crop is
+    the signature of "the detector saw the region, not an object", and it
+    teaches "large uniform texture = this class". Those rows are dropped and
+    counted, never silently learned from.
+    """
+
+    def _seed_full_crop(self, config, db, sample_id, label="cat"):
+        img_dir = config.images_dir() / "20260901" / "front"
+        img_dir.mkdir(parents=True, exist_ok=True)
+        img = img_dir / f"{sample_id}.jpg"
+        Image.new("RGB", (320, 320), (30, 30, 30)).save(img)
+        with db.session() as s:
+            s.add(
+                Sample(
+                    id=sample_id, camera="front", timestamp=100.0, event_id=f"e{sample_id}",
+                    frame_index=0, image_path=str(img), status="collected",
+                    image_domain="detector_region",
+                    frigate_label=label, created_at=utcnow(),
+                )
+            )
+            s.flush()
+            s.add(
+                Annotation(
+                    id=f"a{sample_id}", sample_id=sample_id, source="frigate",
+                    label=label, x1=0.0, y1=0.0, x2=1.0, y2=1.0,
+                    confidence=0.9, verified=0, created_at=utcnow(),
+                )
+            )
+            s.commit()
+
+    def test_full_crop_frigate_label_is_dropped_and_counted(self, config, db, tmp_path):
+        from frigate_learn.dataset.builder import DatasetBuilder
+
+        self._seed_full_crop(config, db, "full1")
+        _seed_sample(config, db, "tight1")
+        summary = DatasetBuilder(config, db).build("vfullcrop", verified_only=False)
+        assert summary.skipped_full_crop == 1, summary
+        emitted = list(iter_manifest(summary.root / "manifest.jsonl"))
+        ids = {r["sample_id"] for r in emitted}
+        assert "full1" not in ids
+        assert "tight1" in ids
+
+    def test_a_near_full_crop_is_still_dropped(self, config, db, tmp_path):
+        from frigate_learn.dataset.builder import DatasetBuilder
+
+        img_dir = config.images_dir() / "20260901" / "front"
+        img_dir.mkdir(parents=True, exist_ok=True)
+        img = img_dir / "near.jpg"
+        Image.new("RGB", (320, 320), (30, 30, 30)).save(img)
+        with db.session() as s:
+            s.add(
+                Sample(
+                    id="near1", camera="front", timestamp=100.0, event_id="en",
+                    frame_index=0, image_path=str(img), status="collected",
+                    image_domain="detector_region", frigate_label="cat", created_at=utcnow(),
+                )
+            )
+            s.flush()
+            s.add(
+                Annotation(
+                    id="anear", sample_id="near1", source="frigate", label="cat",
+                    x1=0.0, y1=0.0, x2=0.995, y2=0.995,
+                    confidence=0.9, verified=0, created_at=utcnow(),
+                )
+            )
+            s.commit()
+        summary = DatasetBuilder(config, db).build("vneartop", verified_only=False)
+        assert summary.skipped_full_crop == 1
+
+    def test_a_moderately_large_box_survives(self, config, db, tmp_path):
+        from frigate_learn.dataset.builder import DatasetBuilder
+
+        _seed_sample(config, db, "mid1")
+        with db.session() as s:
+            ann = s.query(Annotation).filter_by(sample_id="mid1").one()
+            ann.x1, ann.y1, ann.x2, ann.y2 = 0.02, 0.02, 0.90, 0.90
+            s.commit()
+        summary = DatasetBuilder(config, db).build("vmidbox", verified_only=False)
+        assert summary.skipped_full_crop == 0
+        assert summary.images_written >= 1
+
+
+class TestTeacherVetoesUnsupportedLabels:
+    """A full-crop box is necessary but not sufficient evidence of an object.
+
+    The area guard drops a box that fills its crop, but area alone cannot decide
+    the label: on 2026-11-30 v022s held eight `cat` boxes above 90% of the crop
+    and they split cleanly in two. `b2c2b65c` and `ecef8cd7` are genuine
+    close-up cats, while `0ff7e81e` is a food bowl and `9d0c3f7c` is a porch at
+    sunset -- both labelled `cat` at 0.97/0.94 with no cat in frame.
+
+    The pretrained teacher separates them without ambiguity on the same crops:
+
+        crop        teacher cat          truth
+        ---------   ------------------   -----------------
+        9d0c3f7c    none (person .25)    porch, no cat
+        0ff7e81e    none (bowl .79)      bowl, no cat
+        b2c2b65c    0.367                real cat
+        6f435d1f    0.702                real cat
+        ecef8cd7    0.869                real cat
+
+    So a large box whose label the teacher cannot reproduce is a detector
+    hallucination recorded as geometry, and it is dropped. That is also what
+    "retain the original model's knowledge" means in practice: the teacher is
+    the reference for what a class looks like, not just a distillation target.
+    """
+
+    def _seed(self, config, db, sample_id, label="cat", box=(0.02, 0.02, 0.94, 0.94)):
+        img_dir = config.images_dir() / "20260901" / "front"
+        img_dir.mkdir(parents=True, exist_ok=True)
+        img = img_dir / f"{sample_id}.jpg"
+        Image.new("RGB", (320, 320), (30, 30, 30)).save(img)
+        with db.session() as s:
+            s.add(
+                Sample(
+                    id=sample_id, camera="front", timestamp=100.0, event_id=f"e{sample_id}",
+                    frame_index=0, image_path=str(img), status="collected",
+                    image_domain="detector_region", frigate_label=label, created_at=utcnow(),
+                )
+            )
+            s.flush()
+            s.add(
+                Annotation(
+                    id=f"a{sample_id}", sample_id=sample_id, source="frigate", label=label,
+                    x1=box[0], y1=box[1], x2=box[2], y2=box[3],
+                    confidence=0.9, verified=0, created_at=utcnow(),
+                )
+            )
+            s.commit()
+
+    def test_teacher_veto_is_reported(self, config, db, monkeypatch):
+        from frigate_learn.dataset import builder as builder_mod
+
+        self._seed(config, db, "veto1")
+        monkeypatch.setattr(
+            builder_mod, "_teacher_supports_label", lambda path, label: False
+        )
+        summary = DatasetBuilder(config, db).build("vteacherveto", verified_only=False)
+        assert summary.skipped_teacher_veto == 1, summary
+        emitted = list(iter_manifest(summary.root / "manifest.jsonl"))
+        assert not any(r["sample_id"] == "veto1" for r in emitted)
+
+    def test_teacher_agreement_keeps_the_sample(self, config, db, monkeypatch):
+        from frigate_learn.dataset import builder as builder_mod
+
+        self._seed(config, db, "keep1")
+        monkeypatch.setattr(
+            builder_mod, "_teacher_supports_label", lambda path, label: True
+        )
+        summary = DatasetBuilder(config, db).build("vteacherkeep", verified_only=False)
+        assert summary.skipped_teacher_veto == 0
+        assert summary.images_written >= 1
+
+
+class TestFalsePositiveNegativesOutrankMinedTiles:
+    """An operator-confirmed false positive must never lose the cap to a tile.
+
+    `frigate_fp` and mined `background` tiles share one ratio cap, and the
+    emitter sorts by `(camera, timestamp, id)` before spending it. On 2026-11-30
+    that ordering silently dropped the most valuable negative in the pool:
+    camera2's empty food bowl, which the deployed model scored `cat: 0.995` on,
+    was confirmed empty by the label-aware reader and stored as `frigate_fp` --
+    and then never reached a dataset version because 481 mined tiles had already
+    exhausted the cap.
+
+    The two sources are not equivalent evidence. A mined tile says "this frame
+    had no *event*", which is why the miner must verify it. A marked false
+    positive says "this exact input produced this exact wrong answer", which is
+    the thing training has to correct. When the cap binds, the confirmed
+    failure wins.
+    """
+
+    def _seed_positive(self, config, db, sample_id, camera="front", ts=100.0):
+        img_dir = config.images_dir() / "20260901" / camera
+        img_dir.mkdir(parents=True, exist_ok=True)
+        img = img_dir / f"{sample_id}.jpg"
+        Image.new("RGB", (320, 320), (30, 30, 30)).save(img)
+        with db.session() as s:
+            s.add(
+                Sample(
+                    id=sample_id, camera=camera, timestamp=ts, event_id=f"e{sample_id}",
+                    frame_index=0, image_path=str(img), status="collected",
+                    image_domain="detector_region", frigate_label="person",
+                    created_at=utcnow(),
+                )
+            )
+            s.flush()
+            s.add(
+                Annotation(
+                    id=f"a{sample_id}", sample_id=sample_id, source="vlm", label="person",
+                    x1=0.1, y1=0.1, x2=0.6, y2=0.8, confidence=0.9, verified=1,
+                    created_at=utcnow(),
+                )
+            )
+            s.commit()
+
+    def _seed(self, config, db, sample_id, source, camera="camera2", ts=100.0):
+        img_dir = config.images_dir() / "20260901" / camera
+        img_dir.mkdir(parents=True, exist_ok=True)
+        img = img_dir / f"{sample_id}.jpg"
+        Image.new("RGB", (320, 320), (30, 30, 30)).save(img)
+        with db.session() as s:
+            s.add(
+                Sample(
+                    id=sample_id, camera=camera, timestamp=ts, event_id=None,
+                    frame_index=0, image_path=str(img), source=source,
+                    status="collected", image_domain="detector_region",
+                    created_at=utcnow(),
+                )
+            )
+            s.commit()
+
+    def test_a_marked_false_positive_survives_a_tight_cap(self, config, db):
+        for i, sid in enumerate(("pos1", "pos2", "pos3")):
+            self._seed_positive(config, db, sid, ts=float(i))
+        self._seed(config, db, "mined1", "background", ts=100.0)
+        self._seed(config, db, "marked1", "frigate_fp", ts=999.0)
+        summary = DatasetBuilder(config, db).build(
+            "vfpoutranks", verified_only=False, background_ratio=0.5
+        )
+        emitted = {r["sample_id"] for r in iter_manifest(summary.root / "manifest.jsonl")}
+        assert "marked1" in emitted, summary
+
+
+class TestSplitsNeverLeakASession:
+    """A dataset version must be trainable by the pipeline that consumes it.
+
+    `dataset build` assigned each sample to a split from a hash of its own
+    sample_id, so two crops of one event -- or two events six minutes apart on
+    the same camera -- could land on opposite sides of the split. `v022` had 259
+    of 512 sessions spanning more than one split, and `v023s` built that way had
+    257 session leaks and one duplicate image across splits. The new pipeline's
+    split validator refuses such a dataset outright, so the build succeeded and
+    `train-v2` then failed at `_prepare` -- the version was produced but never
+    usable, and the failure surfaced far from its cause.
+
+    Validation on leaked data measures memorisation, so whole sessions must be
+    assigned together. That is what `tools/session_resplit.py` had to repair by
+    hand; the builder should not emit the leak in the first place.
+    """
+
+    def _seed(self, config, db, sample_id, camera, timestamp):
+        img_dir = config.images_dir() / "20260901" / camera
+        img_dir.mkdir(parents=True, exist_ok=True)
+        img = img_dir / f"{sample_id}.jpg"
+        Image.new("RGB", (320, 320), (30, 30, 30)).save(img)
+        with db.session() as s:
+            s.add(
+                Sample(
+                    id=sample_id, camera=camera, timestamp=timestamp,
+                    event_id=f"e{sample_id}", frame_index=0, image_path=str(img),
+                    status="collected", image_domain="detector_region",
+                    frigate_label="person", created_at=utcnow(),
+                )
+            )
+            s.flush()
+            s.add(
+                Annotation(
+                    id=f"a{sample_id}", sample_id=sample_id, source="vlm",
+                    label="person", x1=0.1, y1=0.1, x2=0.6, y2=0.8,
+                    confidence=0.9, verified=1, created_at=utcnow(),
+                )
+            )
+            s.commit()
+
+    def test_crops_of_one_session_land_in_one_split(self, config, db):
+        base = 1_790_000_000.0
+        ids = [f"sess{i}" for i in range(30)]
+        for i, sid in enumerate(ids):
+            self._seed(config, db, sid, "front", base + i * 5.0)
+        summary = DatasetBuilder(config, db).build("vsessions", verified_only=False)
+
+        splits: dict[str, set[str]] = {}
+        for record in iter_manifest(summary.root / "manifest.jsonl"):
+            session = (record["camera"], int(record["timestamp"] // 21600))
+            splits.setdefault(str(session), set()).add(record["split"])
+        leaking = {s: v for s, v in splits.items() if len(v) > 1}
+        assert not leaking, leaking

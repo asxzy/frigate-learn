@@ -1096,8 +1096,47 @@ def mark_deployed_cmd(ctx: click.Context, model: str, version: str) -> None:
     )
 
 
-# --- deploy -----------------------------------------------------------------
+@cli.command("mark-false-positive")
+@click.argument("event_id")
+@click.option("--camera", default=None, help="Camera the event came from (recorded, not required).")
+@click.option("--label", default=None, help="Label the detector fired (recorded, not required).")
+@click.option("--notes", default=None, help="Why it was wrong (e.g. 'glass railing', 'food bowl').")
+@click.pass_context
+def mark_false_positive_cmd(
+    ctx: click.Context,
+    event_id: str,
+    camera: str | None,
+    label: str | None,
+    notes: str | None,
+) -> None:
+    """Record EVENT_ID as a false positive so training learns from it.
 
+    Frigate's own false-positive button is a Frigate+ feature -- on the free
+    build the API answers "PLUS_API_KEY environment variable is not set" -- so
+    the verdict is kept in this database instead. The next `collect` stores the
+    event as a negative and the dataset builder emits its detector-region image
+    with an empty label file.
+    """
+    from .collection.collector import Collector
+
+    config = _load_config(ctx)
+    database = _db(config)
+    database.migrate()
+    collector = Collector(config, database)
+    try:
+        created = collector.mark_false_positive(
+            event_id, camera=camera, label=label, notes=notes
+        )
+    finally:
+        collector.client.close()
+    if not created:
+        click.echo(f"already marked: {event_id}")
+        return
+    click.echo(f"marked false positive: {event_id}")
+    click.echo("run `frigate-learn collect --refresh-images` to store it as a negative")
+
+
+# --- deploy -----------------------------------------------------------------
 
 @cli.command()
 @click.argument("model")

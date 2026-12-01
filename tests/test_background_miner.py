@@ -486,3 +486,73 @@ def test_mining_never_touches_the_frozen_eval_manifest(config, db):
     assert eval_manifest.read_text(encoding="utf-8") == '{"sample_id": "frozen", "camera": "deck"}\n'
     assert (config.background_dir() / "mined.jsonl").is_file()
     assert len(_manifest(config)) == 1
+
+
+class TestClassAwareEmptiness:
+    """A background tile is empty *of the classes being trained*, not of matter.
+
+    On 2026-11-30 camera2's empty food bowl produced `cat: 0.988` for 130s at a
+    time. The bowl is a real object, so the miner's label-free presence question
+    ("is any object present?") answered yes for every frame of that camera, and
+    camera2 ended the day with 1 background tile against deck's 179 -- the
+    camera whose false positive mattered most was the one camera that could not
+    contribute a negative.
+
+    Asked the label-aware question instead, the same reader scores
+    `cat 0.016 / dog 0.020 / person 0.001 / car 0.001` on that bowl frame: it
+    knows none of the tracked classes are there. Emptiness must therefore be
+    judged against the classes the model is trained to find.
+    """
+
+    def test_a_bowl_is_empty_when_only_tracked_classes_matter(
+        self, config, db, monkeypatch
+    ):
+        config.collection.region_crop = True
+        config.classes = ["cat", "person"]
+
+        class _Verdict:
+            object_present = True
+
+        class _LabelVerdict:
+            def __init__(self, agrees):
+                self.label_agrees = agrees
+                self.box_covers_object = agrees
+
+        class _Reconciler:
+            def presence(self, path):
+                return _Verdict()
+
+            def agree(self, path, label):
+                return _LabelVerdict(False)
+
+        monkeypatch.setattr(
+            "frigate_learn.audit.runner.build_reconciler", lambda audit: _Reconciler()
+        )
+        summary = _live_miner(config, db, LiveClient()).mine_live(cameras=["cat_cam"])
+        assert summary.stored == summary.frames > 0
+
+    def test_a_real_cat_still_blocks_the_tile(self, config, db, monkeypatch):
+        config.collection.region_crop = True
+        config.classes = ["cat"]
+
+        class _LabelVerdict:
+            def __init__(self, agrees):
+                self.label_agrees = agrees
+                self.box_covers_object = agrees
+
+        class _Reconciler:
+            def presence(self, path):
+                class _V:
+                    object_present = True
+
+                return _V()
+
+            def agree(self, path, label):
+                return _LabelVerdict(label == "cat")
+
+        monkeypatch.setattr(
+            "frigate_learn.audit.runner.build_reconciler", lambda audit: _Reconciler()
+        )
+        summary = _live_miner(config, db, LiveClient()).mine_live(cameras=["cat_cam"])
+        assert summary.stored == 0
+        assert summary.skipped_present == summary.tiles

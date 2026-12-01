@@ -123,6 +123,31 @@ class DeciderReconciler:
             },
         )
 
+    def labels_present(self, image_path: str | Path, labels) -> dict[str, float]:
+        """Probability that each of ``labels`` is present, in one forward pass.
+
+        The background miner needs this for every tile: judging emptiness one
+        label at a time costs a full inference each (~1.3s on this box), while
+        the decider can answer the whole label set in a single pass. Returns
+        ``{label: p(yes)}``.
+        """
+        wanted = [str(label) for label in labels if label]
+        if not wanted:
+            return {}
+        probs = self._run_questions(
+            image_path, [(_label_question(label), _YES_NO) for label in wanted]
+        )
+        if len(probs) != len(wanted):
+            raise VlmResultError(
+                f"decider returned {len(probs)} answer slots, expected {len(wanted)}"
+            )
+        out: dict[str, float] = {}
+        for label, row in zip(wanted, probs):
+            if len(row) != 2:
+                raise VlmResultError("decider answer widths do not match the question options")
+            out[label] = float(row[_YES_NO.index("yes")])
+        return out
+
     def presence(self, image_path: str | Path) -> PresenceVerdict:
         """Stage 2: is any object present in the box (label-free)?"""
         probs = self._run_questions(image_path, [(_PRESENCE_QUESTION, _YES_NO)])
