@@ -20,8 +20,15 @@ from ..logutil import JobLogTailHandler, job_metadata_log_tail
 
 
 @click.group(name="audit", help="Dataset audit and pseudo-labeling pipeline.")
-def audit_group() -> None:
+@click.pass_context
+def audit_group(ctx: click.Context) -> None:
     """Dataset audit and pseudo-labeling pipeline."""
+    parent = ctx.parent
+    if parent is not None:
+        ctx.obj = dict(parent.obj or {})
+        inherited = parent.params.get("config_path")
+        if inherited and not ctx.obj.get("audit_config_path"):
+            ctx.obj["audit_config_path"] = str(inherited)
 
 
 @audit_group.command(name="run", help="Run the audit pipeline on a dataset.")
@@ -67,6 +74,10 @@ def run_cmd(
     neg_samples: int | None,
 ) -> None:
     """Execute the full audit pipeline."""
+    if config_path is None:
+        inherited = (click.get_current_context().obj or {}).get("audit_config_path")
+        if inherited:
+            config_path = Path(inherited)
     config = load_config(config_path)
     audit = config.audit
     if vlm_concurrency is not None:

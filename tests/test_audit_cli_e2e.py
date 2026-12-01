@@ -798,3 +798,40 @@ def test_remote_sam_http_backend_requires_base_url(tmp_path, fake_vlm):
 
 
 __all__ = ["SamScenario", "StubSamTeacher", "VlmScenario", "_make_handler", "_make_sam_handler", "_write_config", "fake_sam", "fake_vlm"]
+
+def test_parent_config_before_the_subcommand_is_honoured(tmp_path, fake_vlm, monkeypatch):
+    """`--config` before the subcommand must reach `audit run`.
+
+    `audit run` declares its own `--config`, so `frigate-learn --config X audit
+    run` put X on the *parent* context and the subcommand never read it: it fell
+    back to `load_config(None)`, i.e. the repo's own config.yaml. Nothing said
+    so. I hit this running a decider-backed audit and instead launched the
+    configured `opencode_vlm` reader, which spawns a subagent per sample -- the
+    run looked like it was working while doing something entirely different and
+    far more expensive.
+    """
+    from frigate_learn.cli import cli
+
+    scenario, base_url = fake_vlm
+    scenario.class_seq = ["person"]
+    monkeypatch.setattr("frigate_learn.audit.sam.MlxSam3Teacher", StubSamTeacher)
+    dataset = _make_manifest_dataset(tmp_path / "dataset", [
+        {"id": "p1", "label": "person", "rows": 96, "cols": 128, "box": [0.30, 0.30, 0.55, 0.75]},
+    ])
+    cfg = tmp_path / "config.yaml"
+    _write_config(
+        cfg,
+        input_dir=str(dataset),
+        output=str(tmp_path / "out" / "audit"),
+        training=str(tmp_path / "out" / "training"),
+        vlm_base=base_url,
+    )
+
+    runner = CliRunner()
+    result = runner.invoke(
+        cli,
+        ["--config", str(cfg), "audit", "run", "--stats-json"],
+    )
+    assert result.exit_code == 0, result.output
+    assert runner.invoke(cli, ["--config", str(cfg), "audit", "stats",
+                               str(tmp_path / "out" / "audit")]).exit_code == 0
