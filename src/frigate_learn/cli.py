@@ -1071,12 +1071,12 @@ def mark_deployed_cmd(ctx: click.Context, model: str, version: str) -> None:
     "which model is deployed" later. Only a row that passed the gate can be
     marked, and marking one clears the previous deployment.
     """
-    from .evaluation.gate import latest_deployment, mark_deployed
+    from .evaluation.gate import latest_artifact, latest_deployment, mark_deployed
 
     config = _load_config(ctx)
     database = _db(config)
     database.migrate()
-    row = latest_deployment(database, model)
+    row = latest_artifact(database, model) or latest_deployment(database, model)
     if row is None:
         raise click.ClickException(
             f"no gate verdict recorded for {model!r}: run `frigate-learn gate` first"

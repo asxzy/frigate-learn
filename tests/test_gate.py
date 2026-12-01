@@ -917,3 +917,78 @@ class TestDeltasOnlyModeSkipsOnlyTheAbsoluteChecks:
             default_floor=0.5,
         )
         assert gate.passed is False
+
+
+class TestCompiledArtifactIsTraceable:
+    """A verdict without a file, and a file without a verdict, are both useless.
+
+    ``gate`` scores a checkpoint and records a verdict; ``deploy`` compiles it.
+    Before this, ``deploy`` recorded nothing at all, so the ledger held a
+    passing verdict with no artifact and the shipped HEF could not be traced to
+    the verdict that cleared it.
+    """
+
+    def _hef(self, tmp_path, body=b"hef-bytes"):
+        p = tmp_path / "m.hef"
+        p.write_bytes(body)
+        return p
+
+    def test_recording_an_artifact_inherits_the_last_verdict(self, config, db, tmp_path):
+        from frigate_learn.evaluation.gate import latest_artifact, record_artifact
+
+        record_deployment(config, db, _result("m"), _gate(True), version="v1")
+        hef = self._hef(tmp_path)
+        record_artifact(config, db, model_name="m", version="v1", hef_path=hef)
+        row = latest_artifact(db, "m")
+        assert row["verdict"] == "PASS"
+        assert row["artifact_path"] == str(hef)
+        assert row["artifact_hash"]
+
+    def test_a_rejected_checkpoint_does_not_compile_into_a_passing_row(
+        self, config, db, tmp_path
+    ):
+        from frigate_learn.evaluation.gate import latest_artifact, record_artifact
+
+        record_deployment(config, db, _result("m"), _gate(False), version="v1")
+        record_artifact(
+            config, db, model_name="m", version="v1", hef_path=self._hef(tmp_path)
+        )
+        assert latest_artifact(db, "m")["verdict"] == "FAIL"
+
+    def test_marking_points_at_the_artifact_not_the_verdict_row(
+        self, config, db, tmp_path
+    ):
+        from frigate_learn.evaluation.gate import (
+            deployed_model,
+            latest_artifact,
+            mark_deployed,
+            record_artifact,
+        )
+
+        record_deployment(config, db, _result("m"), _gate(True), version="v1")
+        hef = self._hef(tmp_path)
+        record_artifact(config, db, model_name="m", version="v1", hef_path=hef)
+        mark_deployed(db, latest_artifact(db, "m")["id"])
+        live = deployed_model(db)
+        assert live["model_name"] == "m"
+        assert live["artifact_path"] == str(hef)
+
+    def test_dry_run_artifacts_are_flagged(self, config, db, tmp_path):
+        import json as _json
+
+        from frigate_learn.evaluation.gate import latest_artifact
+
+        record_deployment(config, db, _result("m"), _gate(True), version="v1")
+        from frigate_learn.evaluation.gate import record_artifact
+
+        record_artifact(
+            config, db, model_name="m", version="v1",
+            hef_path=self._hef(tmp_path), dry_run=True,
+        )
+        row = latest_artifact(db, "m")
+        with db.session() as session:
+            from frigate_learn.models import Deployment
+
+            stored = session.get(Deployment, row["id"])
+            payload = _json.loads(stored.reasons_json)
+        assert payload["artifact"]["dry_run"] is True

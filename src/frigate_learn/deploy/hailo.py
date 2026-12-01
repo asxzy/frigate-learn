@@ -51,7 +51,7 @@ from pathlib import Path
 
 from ..config import AppConfig
 from ..db import Database
-from ..evaluation.gate import GateResult, record_deployment
+from ..evaluation.gate import GateResult, record_artifact, record_deployment
 from ..logutil import debug, info, warning
 
 HAILO_ARCH = "hailo8"  # Hailo-8 (the Frigate box); not "hailo8l" from its docs
@@ -856,6 +856,16 @@ def deploy(
             artifact_hash=_sha256(hef_path),
             version=version,
             deployed=False,
+        )
+    else:
+        deployment_id = record_artifact(
+            config,
+            db,
+            model_name=model_name,
+            version=version,
+            hef_path=hef_path,
+            hw_arch=hw_arch,
+            dry_run=dry_run,
         )
 
     info("deploy manifest written", model=model_name, hef=hef_path.name)

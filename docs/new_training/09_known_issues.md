@@ -1425,3 +1425,37 @@ first: both candidates score **0** on both at the real operating point
 (KI-040), so the declared tradeoff hides nothing. Had yolo11l fired on
 background, the honest answer would have been to reject it, not to widen the
 gate.
+
+## KI-044 — `deploy` recorded nothing, so the shipped HEF was untraceable
+
+`gate` scores a checkpoint and records a verdict. `deploy` compiles it. The two
+are separate commands, and `deploy` passed no `gate` to `record_deployment`, so
+compiling a model wrote **no row at all**. The ledger ended up holding a passing
+verdict with no artifact, and the artifact with no link back to the verdict that
+cleared it — the shipped file could not be traced to the evaluation it passed.
+
+`record_artifact` writes a row that carries the HEF path and its sha256, and
+**inherits the verdict** from the model's most recent row rather than assuming
+one: a HEF compiled from a checkpoint the gate rejected must not appear as a
+passing deployment. A dry run is recorded with `dry_run: true`, so a placeholder
+can never be mistaken for a compiled model. `latest_artifact` returns the most
+recent row that actually has a file, which is what `mark-deployed` follows — the
+newest row is often a verdict from before the compile, and marking that would
+claim a deployment with no file behind it.
+
+**Verified on the real compile.** `yolo11l-v11l-lr3-cos20.hef` is 28,062,741
+bytes, `hef_embeds_nms` is True, the manifest records 80 classes at 320×320 with
+`regression_length: 16`, and the sha256 in the ledger matches the file on disk
+(`a4e349e0…`). Strides came out `[8, 16, 32]` — the same head geometry as
+`yolov8s-v020`, so yolo11l's deeper backbone does not change the NMS contract.
+
+### The deployed model
+
+```
+Deployed: yolo11l-v11l-lr3-cos20 (v022s) since 2026-12-01T00:18:47Z
+```
+
+Two rows now describe it and they are deliberately different: the **gate
+verdict** row (`golden-v002`) says what it scored, and the **artifact** row
+(`v022s`) says what was compiled. `mark-deployed` follows the artifact, because
+that is the thing that ships.

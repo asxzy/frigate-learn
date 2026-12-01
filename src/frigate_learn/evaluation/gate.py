@@ -677,6 +677,94 @@ def record_deployment(
     return deployment_id
 
 
+def record_artifact(
+    config: AppConfig,
+    db: Database,
+    *,
+    model_name: str,
+    version: str,
+    hef_path: Path,
+    hw_arch: str = "",
+    dry_run: bool = False,
+) -> str:
+    """Attach a compiled HEF to the ledger, inheriting the model's last verdict.
+
+    ``deploy`` and ``gate`` are separate commands: the gate scores a checkpoint
+    and records a verdict, then ``deploy`` compiles it. Recording the compile
+    separately means the artifact the operator ships is traceable to the verdict
+    that cleared it, instead of the ledger holding a verdict with no file and a
+    file with no verdict.
+
+    The verdict is inherited from the model's most recent row rather than
+    assumed: a HEF compiled from a checkpoint the gate rejected must not appear
+    as a passing deployment. A dry run is marked as such, so a placeholder can
+    never be mistaken for a compiled model.
+    """
+    from ..models import Deployment as DeploymentModel
+
+    previous = latest_deployment(db, model_name)
+    verdict = previous["verdict"] if previous else None
+    metrics_json = None
+    reasons_json = None
+    if previous is not None:
+        with db.session() as session:
+            row = session.get(DeploymentModel, previous["id"])
+            if row is not None:
+                metrics_json = row.metrics_json
+                reasons_json = row.reasons_json
+    payload = {
+        "artifact": str(hef_path),
+        "sha256": _sha256_path(hef_path),
+        "hw_arch": hw_arch,
+        "dry_run": dry_run,
+    }
+    if reasons_json:
+        try:
+            parsed = json.loads(reasons_json)
+        except ValueError:
+            parsed = {}
+        parsed["artifact"] = payload
+        reasons_json = json.dumps(parsed, sort_keys=True)
+    else:
+        reasons_json = json.dumps({"artifact": payload}, sort_keys=True)
+    deployment_id = str(uuid.uuid4())
+    with db.session() as session:
+        session.add(
+            DeploymentModel(
+                id=deployment_id,
+                model_name=model_name,
+                version=version,
+                artifact_path=str(hef_path),
+                artifact_hash=payload["sha256"],
+                metrics_json=metrics_json,
+                verdict=verdict,
+                reasons_json=reasons_json,
+                deployed=0,
+                deployed_at=None,
+                created_at=utcnow(),
+            )
+        )
+        session.commit()
+    info(
+        "artifact recorded",
+        model=model_name,
+        hef=hef_path.name,
+        verdict=verdict,
+        dry_run=dry_run,
+    )
+    return deployment_id
+
+
+def _sha256_path(path: Path) -> str:
+    import hashlib
+
+    hasher = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
 def mark_deployed(db: Database, deployment_id: str) -> dict:
     """Record that this deployment is the one running on the box.
 
@@ -717,6 +805,39 @@ def mark_deployed(db: Database, deployment_id: str) -> dict:
     return payload
 
 
+def latest_artifact(db: Database, model_name: str) -> dict | None:
+    """The most recent row for ``model_name`` that actually has a compiled file.
+
+    A model can have many rows -- one per gate evaluation, one per compile --
+    and only some point at an artifact. Marking a model deployed must point at
+    the HEF the operator will ship, not at a verdict row from before the
+    compile, or the ledger claims a deployment with no file behind it.
+    """
+    from ..models import Deployment as DeploymentModel
+
+    with db.session() as session:
+        row = (
+            session.query(DeploymentModel)
+            .filter(
+                DeploymentModel.model_name == model_name,
+                DeploymentModel.artifact_path.isnot(None),
+            )
+            .order_by(DeploymentModel.created_at.desc())
+            .first()
+        )
+        if row is None:
+            return None
+        return {
+            "id": row.id,
+            "model_name": row.model_name,
+            "version": row.version,
+            "verdict": row.verdict,
+            "artifact_path": row.artifact_path,
+            "artifact_hash": row.artifact_hash,
+            "created_at": row.created_at,
+        }
+
+
 def deployed_model(db: Database) -> dict | None:
     """The deployment currently running, or None if nothing was ever marked."""
     from ..models import Deployment as DeploymentModel
@@ -737,6 +858,7 @@ def deployed_model(db: Database) -> dict | None:
             "verdict": row.verdict,
             "deployed_at": row.deployed_at,
             "artifact_path": row.artifact_path,
+            "artifact_hash": row.artifact_hash,
         }
 
 
@@ -758,6 +880,8 @@ def latest_deployment(db: Database, model_name: str | None = None) -> dict | Non
             "verdict": row.verdict,
             "deployed": bool(row.deployed),
             "deployed_at": row.deployed_at,
+            "artifact_path": row.artifact_path,
+            "artifact_hash": row.artifact_hash,
             "metrics": json.loads(row.metrics_json or "{}"),
         }
 
@@ -772,8 +896,10 @@ __all__ = [
     "GateResult",
     "deployed_model",
     "evaluate_gate",
+    "latest_artifact",
     "latest_deployment",
     "mark_deployed",
+    "record_artifact",
     "record_deployment",
     "save_gate_results",
 ]
