@@ -434,3 +434,49 @@ def test_benchmark_candidate_trained_run_keeps_its_name(dbenv, monkeypatch, tmp_
     assert result.exit_code == 0, result.output
     assert evaluated == ["yolov8s-v006"]
     assert seen["names"] == ["yolov8s-v006"]
+
+
+def test_gate_uses_the_configured_baseline(dbenv, monkeypatch, tmp_path):
+    """`gate` must compare against `deployment.baseline`, not a hardcoded name.
+
+    The command's `--baseline` default was the literal `yolov8l`, so a config
+    that pins `deployment.baseline` to the model actually being replaced was
+    silently ignored: the baseline was never found among the results, and every
+    candidate passed with "no baseline: metric deltas skipped". A regression
+    (mAP50 -0.014, below the -0.010 floor) then read as a PASS.
+    """
+    from frigate_learn.evaluation.benchmark import CandidateResult, results_to_json
+    from frigate_learn.evaluation.metrics import DetectionMetrics
+
+    def _res(name, map50):
+        return CandidateResult(
+            name=name,
+            metrics=DetectionMetrics(
+                precision=0.7, recall=0.9, f1=0.7, map50=map50, map50_95=0.45,
+                small_object_recall=0.1, false_positive_rate=0.33, latency_ms=10.0,
+            ),
+            version="golden-v002",
+            kind="golden",
+        )
+
+    results_path = tmp_path / "benchmark-results.json"
+    results_to_json([_res("incumbent", 0.6492), _res("challenger", 0.6347)], results_path)
+
+    cfg = tmp_path / "cfg.yaml"
+    make_config_file(
+        cfg,
+        CONFIG_BODY
+        + "deployment:\n"
+        + "  baseline: incumbent\n"
+        + "  min_map50_delta: -0.01\n"
+        + "  min_recall_delta: -0.01\n"
+        + "  deltas_are_the_only_criterion: true\n",
+    )
+    result = CliRunner().invoke(
+        cli,
+        ["--config", str(cfg), "gate", "--results", str(results_path)],
+        env={**dbenv, "FRIGATE_LEARN_CONFIG": str(cfg)},
+    )
+    assert result.exit_code == 0, result.output
+    assert "[FAIL] challenger" in result.output
+    assert "mAP50 regressed" in result.output

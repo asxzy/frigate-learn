@@ -1008,9 +1008,13 @@ def train(
 
 @cli.command()
 @click.option("--results", "results_path", type=click.Path(exists=True, dir_okay=False), default=None)
-@click.option("--baseline", default="yolov8l", help="Baseline candidate name for deltas.")
+@click.option(
+    "--baseline",
+    default=None,
+    help="Baseline candidate name for deltas (default: deployment.baseline).",
+)
 @click.pass_context
-def gate(ctx: click.Context, results_path: str | None, baseline: str) -> None:
+def gate(ctx: click.Context, results_path: str | None, baseline: str | None) -> None:
     """Evaluate benchmark results against the deployment envelope; record verdicts."""
     from .evaluation.benchmark import results_from_json
     from .evaluation.degenerate import current_probe_set_id
@@ -1023,6 +1027,8 @@ def gate(ctx: click.Context, results_path: str | None, baseline: str) -> None:
     )
 
     config = _load_config(ctx)
+    if baseline is None:
+        baseline = config.deployment.baseline
     database = _db(config)
     database.migrate()
     path = results_path or str(config.resolve(config.data.root, "benchmark-results.json"))
