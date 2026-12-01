@@ -173,6 +173,15 @@ new_training:
   distillation:
     enabled: true
     teacher: yolov8s
+    # The 0.5 default selects almost nothing on pre-NMS head outputs at
+    # imgsz=320: measured on v023ss in the KD train-BN regime, a mixed batch of
+    # 16 leaves 70 of 33600 anchors above 0.5 (0.2%), and a batch can select
+    # none at all -- which is the "selected no anchors" warning. That leaves the
+    # class and box terms structurally silent, so the run distils only
+    # objectness while its config claims three terms. 0.2 keeps the gate
+    # meaningful (146 anchors above it) without admitting noise.
+    score_threshold: 0.2
+    box_threshold: 0.2
   l2_sp:
     enabled: false
     weight: 0.0001
