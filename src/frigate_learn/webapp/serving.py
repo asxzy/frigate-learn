@@ -41,6 +41,33 @@ def resolve_thumb(config: AppConfig, db: Database, sample_id: str) -> Path | Non
         return None
     if thumb.is_file():
         return thumb
+    return _build_thumb(original, thumb)
+
+
+def resolve_audit_thumb(
+    config: AppConfig,
+    sample_id: str,
+    kind: str = "reconciliation",
+) -> Path | None:
+    """Return a thumbnail of an audit artifact, built lazily from disk.
+
+    The audit artifacts are PNG overlays written by the audit pipeline; the
+    review grid wants them small enough that a page of them stays cheap.
+    """
+    from .queries import audit_image_path
+
+    original = audit_image_path(config, sample_id, kind)
+    if original is None:
+        return None
+    thumb = (
+        config.previews_dir() / "audit_thumbs" / kind / f"{sample_id}.jpg"
+    )
+    if thumb.is_file() and thumb.stat().st_mtime >= original.stat().st_mtime:
+        return thumb
+    return _build_thumb(original, thumb)
+
+
+def _build_thumb(original: Path, thumb: Path) -> Path | None:
     thumb.parent.mkdir(parents=True, exist_ok=True)
     try:
         with Image.open(original) as img:
@@ -57,4 +84,9 @@ def resolve_thumb(config: AppConfig, db: Database, sample_id: str) -> Path | Non
     return thumb if thumb.is_file() else None
 
 
-__all__ = ["resolve_image", "resolve_thumb", "THUMB_MAX_WIDTH"]
+__all__ = [
+    "resolve_audit_thumb",
+    "resolve_image",
+    "resolve_thumb",
+    "THUMB_MAX_WIDTH",
+]

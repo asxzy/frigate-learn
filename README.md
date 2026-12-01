@@ -139,13 +139,20 @@ views:
   version, recent `jobs`, and the pipeline-stage strip.
 - **Benchmark** — candidate-vs-baseline metrics, a latency vs mAP50 scatter,
   the deployments ledger, and the **Re-benchmark + gate** button.
-- **Audit** — SAM + VLM reconciliation view: the decision funnel
-  (candidates → SAM ok → VLM verdict → KEEP), per-class accept/drop/pending
-  bars, the per-sample verdict table (filterable by verdict/class), and a
-  detail panel with the reconciliation image the VLM judged, SAM hypothesis,
-  geometry metrics, and the six VLM booleans with failing conditions. The
-  detail panel's override control is the only human verdict touchpoint: flip
-  a sample's KEEP/DROP decision without any per-image review loop.
+- **Audit** — the human re-audit view. A thumbnail grid of the SAM
+  reconciliation images (the same crop the VLM judged, with the Frigate box,
+  SAM box and mask drawn on it), so a dubious decision is visible without
+  opening anything. Each card carries its verdict, label, camera, reason and
+  failing conditions; clicking opens a lightbox with the full-size overlay,
+  `←`/`→` to walk the page, `x` to reject and `k` to keep. Above the grid, a
+  batch bar turns triage into one action: tick cards (or **select all N
+  matching**, which spans pages) and apply **reject selected** / **keep
+  selected** in a single write, with an **undo** button for the last batch.
+  Filters cover verdict, label, reason and whether a sample was overridden;
+  the ✗ button on a card rejects that one sample directly. The decision
+  funnel and per-class bars are still there, folded into a collapsible block,
+  as is a plain-text sample table. Overrides accumulate in the audit root's
+  `overrides.json`, which the pipeline applies on its next run.
 - **Datasets** — dataset version table (train/val splits, verified counts) and
   golden-dataset status.
 - **Training** — pick a training run: best/latest mAP50, weights presence, and
@@ -387,7 +394,7 @@ src/frigate_learn/
 │   └── cache.py           # per-sample caches keyed by the sample hash
 └── webapp/                # local control-panel dashboard (`frigate-learn web`)
     ├── app.py             # FastAPI app factory + static mount
-    ├── api.py             # HTTP surface: 22 endpoints under /api/*
+    ├── api.py             # HTTP surface: 23 endpoints under /api/*
     ├── queries.py         # read-side queries (overview, benchmark, datasets, …)
     ├── serving.py         # image/thumb resolution + on-demand thumbnail cache
     ├── jobs.py            # JobManager: pipeline stages in a background thread (jobs ledger)

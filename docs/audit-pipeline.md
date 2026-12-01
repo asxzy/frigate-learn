@@ -312,6 +312,30 @@ Audit DROP `verification_failed` with an object present stays
 `status="excluded"` instead — no negative at all — when the intent is only to
 keep a poisoned crop out of the positives.
 
+## Human re-audit (the Audit tab)
+
+The pipeline's verdict is not final: a human can override any sample, and
+`overrides.json` in the audit output root (`<audit.output>/overrides.json`)
+is the only thing a review pass writes. Each entry is
+`{sample_id: {status, note, updated_at}}` with `status` in `KEEP`/`DROP`;
+the file is rewritten atomically, and `audit run` (or `--resume`) applies it
+on its next pass — `_apply_override` swaps the status, sets
+`reason=human_override` for a DROP, and records `original_status` /
+`original_reason` in provenance so the pipeline's own verdict stays visible.
+A bulk review is therefore one `overrides.json` write, not one write per
+sample, and removing the entry returns the sample to the pipeline's verdict.
+
+The dashboard's Audit tab is built for that loop: a grid of the reconciliation
+overlays (green Frigate box, blue SAM box, red mask — the same crop the
+reader judged), each card showing verdict, label, camera, reason and failing
+conditions. Clicking a card opens the full overlay; `←`/`→` walk the page, `x`
+rejects and `k` keeps. Ticking cards (or "select all N matching", which spans
+pages through `GET /api/audit/ids`) and pressing **reject selected** writes one
+bulk override, with an **undo** button that removes exactly that batch.
+Filters cover verdict, label, reason and overridden/not. Because the grid is
+about *spotting* a wrong decision, overridden samples are drawn with a dashed
+border and keep their pipeline verdict in the tooltip.
+
 ## Determinism, caches and resume
 
 Every artifact is keyed by a stable sample hash (image content + class +

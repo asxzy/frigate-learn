@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import time
 
 import pytest
@@ -1778,6 +1779,124 @@ def test_audit_source_extra_handles_nested_and_merged(tmp_path):
     assert "extra" not in item["source_extra"]
 
 
+def test_audit_index_thumb_urls_and_reason_filter(tmp_path):
+    _seed_audit_tree(tmp_path)
+    c, _ = _audit_client(tmp_path)
+    idx = c.get("/api/audit").json()
+    s1 = next(s for s in idx["samples"] if s["sample_id"] == "s1")
+    assert s1["camera"] == "front"
+    assert s1["timestamp"] == 1.0
+    assert s1["thumb_url"] == "/audit-images/s1/reconciliation/thumb"
+    assert s1["image_url"] == "/audit-images/s1/reconciliation"
+    s2 = next(s for s in idx["samples"] if s["sample_id"] == "s2")
+    assert "thumb_url" not in s2
+    assert idx["reasons"] == ["sam_failure", "verified_false_positive", "vlm_failure"]
+
+    sam_fail = c.get("/api/audit", params={"reason": "sam_failure"}).json()
+    assert [s["sample_id"] for s in sam_fail["samples"]] == ["s4"]
+    assert sam_fail["total"] == 1
+    assert sam_fail["stats"]["total"] == 4
+
+    no_override = c.get("/api/audit", params={"overridden": "no"}).json()
+    assert no_override["total"] == 4
+    assert c.get("/api/audit", params={"overridden": "yes"}).json()["total"] == 0
+
+
+def test_audit_thumb_endpoint_serves_jpeg(tmp_path):
+    _seed_audit_tree(tmp_path)
+    thumb = tmp_path / "audit" / "s1" / "reconciliation.png"
+    PILImage.new("RGB", (640, 480), color=(0, 200, 0)).save(thumb)
+    c, cfg = _audit_client(tmp_path)
+    r = c.get("/audit-images/s1/reconciliation/thumb")
+    assert r.status_code == 200
+    assert r.headers["content-type"] == "image/jpeg"
+    assert r.content[:2] == b"\xff\xd8"
+    cached = cfg.previews_dir() / "audit_thumbs" / "reconciliation" / "s1.jpg"
+    assert cached.is_file()
+    assert c.get("/audit-images/nope/reconciliation/thumb").status_code == 404
+    assert c.get("/audit-images/s4/reconciliation/thumb").status_code == 404
+    assert c.get("/audit-images/s1/bogus/thumb").status_code == 404
+
+
+def test_audit_thumb_is_cached_and_rebuilt_on_newer_source(tmp_path):
+    _seed_audit_tree(tmp_path)
+    source = tmp_path / "audit" / "s1" / "reconciliation.png"
+    PILImage.new("RGB", (640, 480), color=(0, 200, 0)).save(source)
+    c, cfg = _audit_client(tmp_path)
+    cached = cfg.previews_dir() / "audit_thumbs" / "reconciliation" / "s1.jpg"
+
+    assert c.get("/audit-images/s1/reconciliation/thumb").status_code == 200
+    first = cached.read_bytes()
+    first_mtime = cached.stat().st_mtime
+    assert c.get("/audit-images/s1/reconciliation/thumb").content == first
+    assert cached.stat().st_mtime == first_mtime
+
+    PILImage.new("RGB", (320, 240), color=(0, 0, 200)).save(source)
+    os.utime(source, (first_mtime + 60, first_mtime + 60))
+    assert c.get("/audit-images/s1/reconciliation/thumb").status_code == 200
+    assert cached.read_bytes() != first
+
+
+def test_audit_ids_endpoint_covers_whole_filter(tmp_path):
+    _seed_audit_tree(tmp_path)
+    c, _ = _audit_client(tmp_path)
+    all_ids = c.get("/api/audit/ids").json()
+    assert all_ids["total"] == 4
+    assert all_ids["ids"] == ["s1", "s2", "s3", "s4"]
+    drops = c.get("/api/audit/ids", params={"status": "DROP"}).json()
+    assert drops["ids"] == ["s2", "s4"]
+    page = c.get("/api/audit", params={"limit": 1}).json()
+    assert len(page["samples"]) == 1
+    assert page["total"] == 4
+
+
+def test_audit_bulk_override_apply_and_remove(tmp_path):
+    _seed_audit_tree(tmp_path)
+    c, _ = _audit_client(tmp_path)
+
+    r = c.put("/api/audit/overrides", json={
+        "sample_ids": ["s1", "s3"], "status": "drop", "note": "obvious FP",
+    })
+    assert r.status_code == 200
+    body = r.json()
+    assert body["updated"] == ["s1", "s3"]
+    assert body["overrides"]["s1"]["status"] == "DROP"
+
+    idx = c.get("/api/audit").json()
+    by_id = {s["sample_id"]: s for s in idx["samples"]}
+    assert by_id["s1"]["status"] == "DROP"
+    assert by_id["s1"]["pipeline_status"] == "KEEP"
+    assert by_id["s3"]["status"] == "DROP"
+    assert by_id["s3"]["pipeline_status"] == "PENDING"
+    assert idx["stats"]["accepted"] == 0
+    assert idx["stats"]["dropped"] == 4
+
+    overridden = c.get("/api/audit", params={"overridden": "yes"}).json()
+    assert [s["sample_id"] for s in overridden["samples"]] == ["s1", "s3"]
+
+    r = c.post("/api/audit/overrides/remove", json={"sample_ids": ["s1", "s3", "s9"]})
+    assert r.json()["removed"] == ["s1", "s3"]
+    idx = c.get("/api/audit").json()
+    by_id = {s["sample_id"]: s for s in idx["samples"]}
+    assert by_id["s1"]["status"] == "KEEP"
+    assert by_id["s3"]["status"] == "PENDING"
+
+
+def test_audit_bulk_override_rejects_unknown_and_bad_status(tmp_path):
+    _seed_audit_tree(tmp_path)
+    c, _ = _audit_client(tmp_path)
+    r = c.put("/api/audit/overrides", json={"sample_ids": ["s1", "ghost"], "status": "DROP"})
+    assert r.status_code == 400
+    assert "ghost" in r.json()["detail"]
+    assert c.get("/api/audit/overrides").json()["overrides"] == {}
+
+    r = c.put("/api/audit/overrides", json={"sample_ids": ["s1"], "status": "MAYBE"})
+    assert r.status_code == 400
+
+    r = c.put("/api/audit/overrides", json={"sample_ids": [], "status": "DROP"})
+    assert r.status_code == 400
+
+
 def test_sample_sources_lists_distinct_sources(seeded):
     from frigate_learn.models import Sample, utcnow
 
@@ -1926,3 +2045,32 @@ def test_training_index_reports_a_run_that_is_still_training(tmp_path):
     by_name = {r["run"]: r for r in queries.training_index(cfg)["runs"]}
     assert by_name["yolov8l-live"]["active"] is True
     assert by_name["yolov8s-done"]["active"] is False
+
+
+def test_audit_override_store_bulk_helpers(tmp_path):
+    from frigate_learn.audit.overrides import (
+        OverrideError,
+        load_overrides,
+        remove_overrides,
+        save_overrides,
+    )
+
+    root = tmp_path / "audit"
+    written = save_overrides(root, ["a", "b", "a"], "DROP", " batch note ")
+    assert sorted(written) == ["a", "b"]
+    assert written["a"]["status"] == "DROP"
+    assert written["a"]["note"] == "batch note"
+    stored = load_overrides(root)
+    assert sorted(stored) == ["a", "b"]
+    assert stored["a"]["updated_at"]
+
+    assert remove_overrides(root, ["a", "ghost"]) == ["a"]
+    assert sorted(load_overrides(root)) == ["b"]
+    assert remove_overrides(root, ["ghost"]) == []
+
+    with pytest.raises(OverrideError):
+        save_overrides(root, [], "DROP")
+    with pytest.raises(OverrideError):
+        save_overrides(root, ["ok", "../escape"], "DROP")
+    with pytest.raises(OverrideError):
+        save_overrides(root, ["ok"], "MAYBE")
