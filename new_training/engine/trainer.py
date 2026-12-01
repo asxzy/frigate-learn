@@ -1504,6 +1504,14 @@ class Trainer:
         zero bicycles across 400 training crops (it calls them person/boat/chair),
         and the student lost bicycles entirely while the KD ratio looked healthy.
         That is invisible in every aggregate, so it is counted here.
+
+        The probe spends its budget on each watched class's own samples before
+        filling from the head of train. Reading ``train[:64]`` alone finds a rare
+        class only by luck: train is ordered by camera, and on `v023ss` that
+        window held 1 of 103 `cat` crops. The teacher fires on cat (39 of 40
+        crops checked directly), yet the check reported it silent and warned that
+        distillation could not preserve the very class the false-positive work
+        was about. A rare class is exactly the one worth asking about.
         """
         import torch
 
@@ -1517,11 +1525,33 @@ class Trainer:
         seen: set[str] = set()
         device = self._device
         batch_size = 8
-        limit = min(len(train), 64)
+        per_class_budget = max(4, 64 // max(len(watched), 1))
+        probes: list = []
+        claimed: set[str] = set()
+        for name in watched:
+            taken = 0
+            for sample in train:
+                if taken >= per_class_budget:
+                    break
+                if name not in (getattr(sample, "labels", ()) or ()):
+                    continue
+                if getattr(sample, "sample_id", id(sample)) in claimed:
+                    continue
+                probes.append(sample)
+                claimed.add(getattr(sample, "sample_id", id(sample)))
+                taken += 1
+        for sample in train:
+            if len(probes) >= 128:
+                break
+            key = getattr(sample, "sample_id", id(sample))
+            if key in claimed:
+                continue
+            probes.append(sample)
+            claimed.add(key)
         indices = [lookup[name] for name in watched]
         with torch.no_grad():
-            for start in range(0, limit, batch_size):
-                chunk = train[start : start + batch_size]
+            for start in range(0, len(probes), batch_size):
+                chunk = probes[start : start + batch_size]
                 images = []
                 for sample in chunk:
                     try:

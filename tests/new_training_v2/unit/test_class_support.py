@@ -371,3 +371,84 @@ class TestSupportDerivedMask:
         )
         assert dropped == ["bicycle"]
         assert "bicycle" not in kept
+
+
+class TestTeacherSilenceLooksAtTheWholeTrainingSet:
+    """Probing 64 crops finds rare classes only by luck.
+
+    The silence check read ``train[:64]``, and train is ordered by camera. On
+    v023ss that window held 1 `cat` crop out of 103, and the teacher does fire
+    on cat (39 of 40 crops checked directly). The check reported cat silent, and
+    the launch warning told the operator that distillation could not preserve the
+    one class the false-positive work was about -- a false alarm that costs a
+    real class its credibility.
+
+    A class this rare is exactly the one worth asking about, so the probe must
+    reach every class that has training samples rather than the first N rows.
+    """
+
+    def _trainer(self, fires_on: set[str], cat_marker: float = 0.9):
+        import torch
+
+        class Teacher:
+            def __call__(self, images):
+                scores = torch.full((images.shape[0], 80, 4), -20.0)
+                for row in range(images.shape[0]):
+                    red = float(images[row, 0].mean())
+                    for name in fires_on:
+                        if name == "cat" and red < cat_marker:
+                            continue
+                        scores[row, COCO_INDEX[name], :] = float(
+                            torch.logit(torch.tensor(0.9))
+                        )
+                return {"scores": scores}
+
+        class Trainer:
+            config = type(
+                "TrainerConfig", (), {"classes": tuple(COCO_INDEX), "imgsz": 320}
+            )()
+            _device = torch.device("cpu")
+            _teacher = None
+
+        trainer = Trainer()
+        trainer._teacher = Teacher()
+        return trainer
+
+    def _call(self, trainer, samples):
+        from new_training.engine.trainer import Trainer
+
+        trainer._sample_set = type(
+            "SampleSet", (), {"by_split": lambda self, split: samples}
+        )()
+        names = {index: name for name, index in COCO_INDEX.items()}
+        return Trainer._teacher_silent_classes(trainer, names)
+
+    def _sample(self, index, labels, red=0.0):
+        import tempfile
+        from pathlib import Path
+
+        from PIL import Image
+
+        if not hasattr(self, "_dir"):
+            self._dir = Path(tempfile.mkdtemp())
+        path = self._dir / f"s{index}.png"
+        Image.new("RGB", (64, 64), (int(red * 255), 40, 40)).save(path)
+        return type(
+            "Sample",
+            (),
+            {"sample_id": f"s{index}", "image_path": path, "labels": labels},
+        )()
+
+    def test_a_rare_class_beyond_the_first_probe_window_is_not_called_silent(self):
+        samples = [self._sample(i, ("person",)) for i in range(120)]
+        samples.append(self._sample(999, ("cat",), red=1.0))
+        trainer = self._trainer({"person", "cat"})
+        silent = self._call(trainer, samples)
+        assert "cat" not in silent
+
+    def test_a_class_with_samples_the_teacher_never_fires_on_is_still_silent(self):
+        samples = [self._sample(i, ("person",)) for i in range(100)]
+        samples.append(self._sample(999, ("bicycle",)))
+        trainer = self._trainer({"person"})
+        silent = self._call(trainer, samples)
+        assert "bicycle" in silent
