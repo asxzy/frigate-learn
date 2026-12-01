@@ -943,6 +943,91 @@ class TestPlanningIsBatched:
     rather than once per sample.
     """
 
+    def test_reader_is_also_released_while_sam_runs(self, tmp_path, fake_vlm, monkeypatch):
+        """The decider must give up memory before SAM's phase, too.
+
+        Releasing SAM before the reader only fixes half the contention: the 4GB
+        decider then stayed resident while the next batch of SAM passes ran, and
+        the two still paged each other. Measured at ~11.5s/sample against 2.0s
+        when only one model is loaded. Each batch now releases the reader before
+        touching SAM.
+        """
+        from frigate_learn.audit.pipeline import AuditPipeline, PipelineOptions
+
+        scenario, _ = fake_vlm
+        scenario.class_seq = ["person"] * 8
+        events = []
+
+        class TrackingSam:
+            model_key = "stub-sam:rect:1"
+            absent_classes = set()
+
+            def __init__(self, **kwargs):
+                pass
+
+            def predict(self, image, frigate_class, frigate_bbox):
+                import numpy as np
+                from frigate_learn.audit.types import BoundingBox, Mask, SamResult
+
+                events.append("sam.predict")
+                return SamResult(
+                    class_name=frigate_class,
+                    bbox=BoundingBox(0.3, 0.3, 0.55, 0.75),
+                    mask=Mask(np.ones((image.height, image.width), dtype=bool)),
+                    confidence=0.99,
+                )
+
+            def unload(self):
+                events.append("sam.unload")
+
+            def is_available(self):
+                return True
+
+        class Plan:
+            outcome = None
+            obj = None
+            sam_result = None
+
+        pipeline = AuditPipeline.__new__(AuditPipeline)
+        prep = {"n": 0}
+
+        def fake_prepare(obj, options, st, cs):
+            prep["n"] += 1
+            events.append("prepare")
+            return Plan()
+
+        pipeline._prepare_object = fake_prepare
+        pipeline._account_outcome = lambda *a, **k: None
+        pipeline._reader_questions = lambda plan: events.append("reader") or None
+        pipeline._finish_object = lambda *a, **k: "accepted"
+
+        class TrackingReader:
+            def __init__(self):
+                self.__class__.__module__ = "frigate_learn.audit.decider"
+
+            def unload(self):
+                events.append("reader.unload")
+
+        pipeline.reconciler = type(
+            "R", (), {"__module__": "frigate_learn.audit.decider",
+                      "unload": lambda self: events.append("reader.unload")}
+        )()
+        pipeline.sam_teacher = TrackingSam()
+
+        stats = type("S", (), {"total": 0, "class_stats": lambda self, n: {}})()
+        objs = []
+        for i in range(4):
+            o = type("O", (), {})()
+            o.sample_id = f"s{i}"
+            o.class_name = "person"
+            objs.append(o)
+
+        pipeline._run_serial(objs, PipelineOptions(phase_batch_size=2), stats, 0, 0)
+
+        assert "reader.unload" in events
+        first_prepare = events.index("prepare")
+        assert "reader.unload" in events[:first_prepare]
+
     def test_sam_is_released_per_batch_not_once_at_the_end(
         self, tmp_path, fake_vlm, monkeypatch
     ):

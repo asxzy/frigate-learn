@@ -152,6 +152,10 @@ class DeciderReconciler:
             out[label] = float(row[_YES_NO.index("yes")])
         return out
 
+    def unload(self) -> None:
+        """Release this reconciler's model (see module ``unload``)."""
+        unload(self.model, self.device)
+
     def presence(self, image_path: str | Path) -> PresenceVerdict:
         """Stage 2: is any object present in the box (label-free)?"""
         probs = self._run_questions(image_path, [(_PRESENCE_QUESTION, _YES_NO)])
@@ -210,6 +214,28 @@ def _resolve_device(device: str):
     return torch.device(choice)
 
 
+def unload(model_repo: str, device: str = "auto") -> None:
+    """Drop a loaded decider so SAM can have the memory back.
+
+    The audit alternates phases: SAM prepares a batch, then the reader answers
+    for it. Leaving the 4GB decider resident while SAM runs the next batch puts
+    both models in 16GB of unified memory, which is the contention the phase
+    split exists to avoid -- measured at ~11.5s/sample against 2.0s when only
+    one is loaded. `_get_model` reloads on demand, so this costs a reload per
+    batch and buys the model the whole machine while it runs.
+    """
+    key = f"{model_repo}|{device}"
+    with _LOCK:
+        _LOADED.pop(key, None)
+    try:
+        import torch
+
+        if torch.backends.mps.is_available():
+            torch.mps.empty_cache()
+    except Exception:
+        pass
+
+
 def _get_model(model_repo: str, device: str = "auto"):
     """Load the vision decision model once per repo/device (thread-safe)."""
     key = f"{model_repo}|{device}"
@@ -234,4 +260,5 @@ def _get_model(model_repo: str, device: str = "auto"):
 
 __all__ = [
     "DeciderReconciler",
+    "unload",
 ]

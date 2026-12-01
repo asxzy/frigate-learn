@@ -298,6 +298,10 @@ class AuditPipeline:
         for start in range(0, len(objects), batch_size):
             batch = objects[start : start + batch_size]
             plans: list[tuple] = []
+            if self._reader_is_local():
+                release_reader = getattr(self.reconciler, "unload", None)
+                if callable(release_reader):
+                    release_reader()
             for obj in batch:
                 stats.total += 1
                 cs = stats.class_stats(obj.class_name)
@@ -331,16 +335,20 @@ class AuditPipeline:
             del plans
         return processed_count, consecutive_vlm_errors
 
-    def _release_sam_between_phases(self, options: PipelineOptions) -> bool:
-        """Whether the reader phase runs without SAM resident.
+    def _reader_is_local(self) -> bool:
+        """Whether the reader model shares this process's memory.
 
-        Only the local decider competes for memory; a remote reader (oMLX VLM
-        server, opencode subagent) keeps model weights in another process, so
-        unloading SAM there would pay a reload for nothing.
+        Only the local decider competes with SAM; a remote reader (oMLX VLM
+        server, opencode subagent) keeps its weights in another process, so
+        unloading either side there would pay a reload for nothing.
         """
+        return type(self.reconciler).__module__.endswith(".decider")
+
+    def _release_sam_between_phases(self, options: PipelineOptions) -> bool:
+        """Whether the reader phase runs without SAM resident."""
         if options.sam_only:
             return False
-        return type(self.reconciler).__module__.endswith(".decider")
+        return self._reader_is_local()
 
     def _run_parallel(
         self, objects: list, options: PipelineOptions, stats: AuditStats,
