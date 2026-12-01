@@ -14,6 +14,19 @@ Stage 1 (verification)
   geometry gates to pass. A KEEP is labeled with the Frigate label and the
   SAM-refined box/mask.
 
+  One case is not a disagreement about *content*: the reader agrees with the
+  label but reports the stored box does not cover the object
+  (``label_agrees`` true, ``box_covers_object`` false), while SAM grounds the
+  object above ``sam_grounding_ratio``. The object is really there and the
+  stored box is the only thing wrong -- and the KEEP path replaces that box
+  with the SAM one anyway, so the box has no reason to veto the sample. This
+  keeps it. Frigate records the whole region when its own detection fills the
+  region, so these crops routinely arrive with sliver or whole-frame boxes on
+  a perfectly good cat or person; dropping them lost real animals, and the
+  same crops then re-entered training through the detector-label fallback as
+  fully-labelled false positives. An ungrounded SAM mask still drops, because
+  a prompt-following sliver is no evidence that an object is present.
+
 Stage 2 (presence fallback), only when the stage-1 auditors do NOT all
 agree (and neither reader failed environmentally): the reader is asked the
 label-free presence question.
@@ -250,17 +263,34 @@ def decide_sample(
         )
 
     gates = gates if gates is not None else GeometryThresholds()
-    agree = sam_agrees(sam_result, frigate_label) and vlm_result.all_conditions_met
-    if agree:
-        geometry_violations = gates.violations(geometry) if geometry is not None else []
-        if geometry_violations:
+    sam_ok = sam_agrees(sam_result, frigate_label)
+    geometry_violations = gates.violations(geometry) if geometry is not None else []
+    if sam_ok and vlm_result.all_conditions_met:
+        if not geometry_violations:
             return Decision(
-                status="DROP",
-                reason=REASON_SAM_GEOMETRY,
+                status="KEEP",
+                reason=None,
                 frigate_label=frigate_label,
                 sam_class=sam_result.class_name,
-                failing_conditions=[f"geometry:{v}" for v in geometry_violations],
+                training_label=frigate_label,
+                bbox_source="sam",
+                mask_source="sam",
             )
+        return Decision(
+            status="DROP",
+            reason=REASON_SAM_GEOMETRY,
+            frigate_label=frigate_label,
+            sam_class=sam_result.class_name,
+            failing_conditions=[f"geometry:{v}" for v in geometry_violations],
+        )
+
+    if (
+        sam_ok
+        and vlm_result.label_agrees
+        and not vlm_result.box_covers_object
+        and sam_grounds_object(sam_result, sam_grounding_ratio)
+        and not geometry_violations
+    ):
         return Decision(
             status="KEEP",
             reason=None,

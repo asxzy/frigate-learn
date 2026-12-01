@@ -1,10 +1,12 @@
 """Decision engine tests: the two-stage auditor agreement rule.
 
 KEEP only when SAM agrees AND the stage-1 reader agrees (label_agrees +
-box_covers_object) AND the optional geometry gates pass. When the
-stage-1 auditors do not all agree, stage 2 (presence) resolves: no
-object => hard negative (verified_false_positive) unless SAM grounded
-the crop (sam_grounding_ratio), which stays an unresolved
+box_covers_object) AND the optional geometry gates pass, or when the reader
+agrees with the label and SAM grounds the object but the stored Frigate box
+does not cover it -- the KEEP path relabels with the SAM box, so that box
+cannot disprove the content. When the stage-1 auditors do not agree, stage 2
+(presence) resolves: no object => hard negative (verified_false_positive)
+unless SAM grounded the crop (sam_grounding_ratio), which stays an unresolved
 verification_failed; object present => DROP; stage-2/reader transport
 failures => PENDING. No auto-relabeling, no UNCERTAIN bucket.
 """
@@ -185,12 +187,22 @@ def test_vlm_label_disagree_stage2_object_present_drops():
     assert "presence_confirmed" in decision.failing_conditions
 
 
-def test_bbox_not_covering_drops_via_stage2():
+def test_bbox_not_covering_drops_when_sam_does_not_ground():
+    """An ungrounded mask cannot rescue a failed box-coverage check.
+
+    ``box_covers_object`` false used to DROP unconditionally. It now keeps the
+    sample when SAM actually grounded the object, because the KEEP path
+    relabels with the SAM box and the stored Frigate box is replaced anyway.
+    What must not change: a prompt-following sliver from SAM is no evidence the
+    object is there, so this crop stays a DROP.
+    """
+    sam = _sam_result(mask=_mask(block=(0, 0, 1, 1)))
     vlm = _vlm(box_covers_object=False)
-    decision = decide_sample(_sam_result(), vlm, _presence(), _geometry(), "person")
+    decision = decide_sample(sam, vlm, _presence(), _geometry(), "person")
     assert decision.status == "DROP"
     assert decision.reason == REASON_VERIFICATION_FAILED
-    assert is_valid_training_sample(_sam_result(), vlm, "person") is False
+    assert "presence_confirmed" in decision.failing_conditions
+    assert is_valid_training_sample(sam, vlm, "person") is False
 
 
 def test_ungrounded_sam_agree_stage2_no_object_is_hard_negative():
@@ -281,3 +293,44 @@ def test_decision_as_dict_serializable():
     import json
 
     json.dumps(d)
+
+def test_confirmed_object_with_a_sliver_frigate_box_is_kept():
+    """Frigate's stored box is not evidence about what is in the crop.
+
+    When the reader agrees with the label and SAM grounds the object above the
+    grounding ratio, the object is really there -- the only failed condition is
+    that the *stored box* does not cover it. Frigate records the whole region
+    when its own detection fills the region, so these crops arrive with sliver
+    or whole-frame boxes on a perfectly good cat/person. The KEEP path already
+    relabels with the SAM-refined box (`bbox_source: "sam"`), so the stored box
+    is replaced either way and has no reason to veto the sample.
+
+    Dropping instead lost real cats: 40 of the 119 such samples in the audited
+    store were `cat`, and all four inspected by eye were cats at bowls. Because
+    the same crop then re-entered `v023ss` as an audit-DROP label, the poison
+    reached training as a fully-labelled false positive.
+    """
+    sam = _sam_result()
+    vlm = _vlm(label_agrees=True, box_covers_object=False)
+    decision = decide_sample(
+        sam, vlm, _presence(object_present=True), _geometry(), "person"
+    )
+    assert decision.status == "KEEP"
+    assert decision.training_label == "person"
+    assert decision.bbox_source == "sam"
+
+
+def test_confirmed_object_with_an_ungrounded_mask_still_drops():
+    """The grounding ratio still has to pass.
+
+    A sliver-sized SAM mask is what a prompted SAM returns on a plain
+    background crop, so it is no evidence that an object is there. Only a
+    grounded mask may turn a failed box-coverage check into a KEEP.
+    """
+    sam = _sam_result(mask=_mask(block=(0, 0, 1, 1)))
+    vlm = _vlm(label_agrees=True, box_covers_object=False)
+    decision = decide_sample(
+        sam, vlm, _presence(object_present=True), _geometry(), "person"
+    )
+    assert decision.status == "DROP"
+    assert "presence_confirmed" in decision.failing_conditions

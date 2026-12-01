@@ -10,7 +10,13 @@ pipeline runs a **two-stage auditor agreement protocol**:
   box actually contains the Frigate label. SAM ground-truths the label inside
   the box; the reader answers the strict question `label_agrees` +
   `box_covers_object`. A sample is KEEP only when **all auditors agree** and
-  the deterministic geometry gates pass.
+  the deterministic geometry gates pass — with one exception that is not a
+  disagreement about content: if the reader agrees with the label and SAM
+  grounds the object, but reports the stored box does not cover it, the sample
+  is KEEPed with the SAM box. The KEEP path replaces the stored box anyway, so
+  a sliver or whole-region Frigate box (which Frigate records when its own
+  detection fills the region) cannot disprove the object. An *ungrounded* SAM
+  mask still drops: a prompt-following sliver is no evidence of presence.
 * **Stage 2 (presence fallback).** Only when the stage-1 auditors do *not*
   all agree, the reader is asked the label-free question *is any object
   present?* A confirmed "no object" is a **confirmed false positive**: the
@@ -223,6 +229,9 @@ verdict can never be replayed for the VLM or vice versa.
 6. the two-stage rule:
    * all auditors agree (SAM result whose class canonicalizes to the label,
      AND `label_agrees` + `box_covers_object`) plus geometry gates ⇒ KEEP
+   * the reader agrees with the label and SAM grounds the object, but the
+     stored box does not cover it ⇒ KEEP with the SAM box (the KEEP path
+     replaces that box; an ungrounded mask still falls through to stage 2)
    * otherwise stage 2 (cached): the label-free presence question
      `object_present`;
       * no object, SAM grounded nothing ⇒ DROP
