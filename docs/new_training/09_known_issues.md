@@ -227,9 +227,20 @@ selects no anchors, naming the thresholds and the remedy. The anchor counts are
 also carried in the loss components (`kd_cls_anchors`, `kd_box_anchors`), so a
 run's own logs can be checked after the fact.
 
+**Resolved knob (2026-12-01):** the warning told the operator to "lower
+score_threshold/box_threshold", but `CompositeLoss.build` was never given the
+values the trainer had: `DistillationConfig` had no such fields and the build
+call passed neither, so the default 0.5 was unreachable from YAML. Every run
+distilled only objectness while looking configured. Both are now
+`new_training.distillation.{score_threshold,box_threshold}` and are forwarded
+through `CompositeLoss.build`.
+
 **Open:** the 0.5 default is inherited from the original design and has not been
 tuned against real Frigate crops at the deployment `imgsz`. Until it is, treat a
-zero anchor count as a configuration question, not a converged KD term.
+zero anchor count as a configuration question, not a converged KD term. Measured
+on `v023ss` at `imgsz=320` in the KD train-BN regime, a mixed batch of 16 leaves
+70 of 33 600 anchors above 0.5 (0.2%); dropping the gate to 0.05 admits 398 and
+0.2 admits 146.
 
 ---
 

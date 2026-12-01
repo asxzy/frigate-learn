@@ -85,6 +85,8 @@ class DistillationConfig:
     obj_weight: float = 0.5
     box_weight: float = 0.5
     temperature: float = 2.0
+    score_threshold: float | None = None
+    box_threshold: float | None = None
 
     def validate(self) -> None:
         for name in ("cls_weight", "obj_weight", "box_weight"):
@@ -92,6 +94,10 @@ class DistillationConfig:
                 raise ConfigError(f"new_training.distillation.{name} must be >= 0")
         if self.temperature <= 0:
             raise ConfigError("new_training.distillation.temperature must be > 0")
+        if self.score_threshold is not None and not 0.0 <= self.score_threshold < 1.0:
+            raise ConfigError("new_training.distillation.score_threshold must be in [0, 1)")
+        if self.box_threshold is not None and not 0.0 < self.box_threshold <= 1.0:
+            raise ConfigError("new_training.distillation.box_threshold must be in (0, 1]")
         if self.enabled and not any(
             (self.cls_weight, self.obj_weight, self.box_weight)
         ):
@@ -406,6 +412,16 @@ def parse_new_training(raw: Mapping[str, Any] | None) -> NewTrainingSettings:
         obj_weight=float(distill.get("obj_weight", 0.5)),
         box_weight=float(distill.get("box_weight", 0.5)),
         temperature=float(distill.get("temperature", 2.0)),
+        score_threshold=(
+            None
+            if distill.get("score_threshold") is None
+            else float(distill["score_threshold"])
+        ),
+        box_threshold=(
+            None
+            if distill.get("box_threshold") is None
+            else float(distill["box_threshold"])
+        ),
     )
     sp = section("l2_sp")
     settings.l2_sp = L2SpConfig(

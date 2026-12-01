@@ -105,6 +105,10 @@ class CompositeLoss:
                     "distillation.enabled: false"
                 )
             extra: dict[str, float] = {}
+            if score_threshold is None:
+                score_threshold = getattr(distillation_config, "score_threshold", None)
+            if box_threshold is None:
+                box_threshold = getattr(distillation_config, "box_threshold", None)
             if score_threshold is not None:
                 extra["score_threshold"] = float(score_threshold)
             if box_threshold is not None:

@@ -30,6 +30,8 @@ import torch.nn.functional as F  # noqa: E402
 from new_training.config import DistillationConfig  # noqa: E402
 from new_training.losses.detection import NativeDetectionLoss  # noqa: E402
 from new_training.losses.distillation import (  # noqa: E402
+    DEFAULT_BOX_THRESHOLD,
+    DEFAULT_SCORE_THRESHOLD,
     DistillationLoss,
     DistillationShapeError,
 )
@@ -520,3 +522,46 @@ class TestKDBoxTermIsInImageUnits:
         small, _ = self._value(320, lambda s: 0.01 * 320 / s.reshape(-1))
         large, _ = self._value(320, lambda s: 0.10 * 320 / s.reshape(-1))
         assert small < large
+
+
+class TestConfiguredKDThresholdsReachTheLoss:
+    """`distillation.score_threshold` must actually reach `DistillationLoss`.
+
+    `CompositeLoss.build` already accepted `score_threshold`/`box_threshold`, but
+    nothing ever passed them: the trainer built the loss without them, so the
+    documented YAML escape hatch for the starved-anchor warning did not exist.
+    Every run distilled only objectness while looking configured.
+
+    At the default 0.5 gate, pre-NMS teacher scores on a mixed batch leave ~0.2%
+    of anchors selected (70 of 33600 measured at imgsz=320 in the KD train-BN
+    regime), and a batch can select none at all -- which is the warning the
+    operator then cannot act on. This pins the plumbing rather than the number.
+    """
+
+    def test_composite_forwards_configured_thresholds(self):
+        from new_training.losses.composite import CompositeLoss
+
+        _, student, detection = _student(160)
+        loss = CompositeLoss.build(
+            detection,
+            student=student,
+            distillation_config=DistillationConfig(
+                score_threshold=0.0, box_threshold=1e-9
+            ),
+            teacher_available=True,
+        )
+        assert loss.distillation.config.score_threshold == 0.0
+        assert loss.distillation.config.box_threshold == 1e-9
+
+    def test_defaults_stay_at_the_documented_gate(self):
+        from new_training.losses.composite import CompositeLoss
+
+        _, student, detection = _student(160)
+        loss = CompositeLoss.build(
+            detection,
+            student=student,
+            distillation_config=DistillationConfig(),
+            teacher_available=True,
+        )
+        assert loss.distillation.config.score_threshold == DEFAULT_SCORE_THRESHOLD
+        assert loss.distillation.config.box_threshold == DEFAULT_BOX_THRESHOLD

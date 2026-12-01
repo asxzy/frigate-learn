@@ -593,6 +593,8 @@ class Trainer:
             l2_sp_config=self.config.new.l2_sp,
             fn_config=self.config.new.fn_auxiliary,
             teacher_available=self._teacher is not None,
+            score_threshold=self.config.new.distillation.score_threshold,
+            box_threshold=self.config.new.distillation.box_threshold,
         )
         self._optimizer = build_optimizer(
             model,

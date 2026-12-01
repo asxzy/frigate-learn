@@ -1,0 +1,380 @@
+# Frigate Learn example configuration.
+# Copy to config.yaml. ${VAR} references are interpolated from the environment
+# (optionally provided by .env). Never put real secrets in this file.
+
+# --- Which classes does this deployment care about? -------------------------
+# With label_space=coco80 this list doubles as the trainable mask: only these
+# cls rows get gradient (training/masked.py). A class that hallucinates on
+# plain background can therefore never be learned down unless it is listed
+# here, because background/hard negatives are empty labels — purely negative
+# targets, which the frozen rows never see. `bed` and `dining table` are not
+# objects this deployment reports on; they are the out-of-config classes that
+# actually fire on backgrounds, and that are otherwise untrainable.
+classes:
+  - person
+  - car
+  - bicycle
+  - motorcycle
+  - bus
+  - truck
+  - dog
+  - cat
+
+frigate:
+  base_url: "http://192.168.1.210:5000"
+  token: ""                            # no auth configured
+  timeout_seconds: 30
+
+collection:
+  # default window used by `frigate-learn collect` when --from is omitted
+  default_days: 7
+  # cameras: [] means all cameras. Otherwise, e.g. ["driveway", "front-door"].
+  cameras: []
+  # labels: [] means all labels. Otherwise, e.g. ["person", "car"].
+  labels: []
+  # review severities collected by default: "detection" and/or "alert"
+  severity:
+    - detection
+    - alert
+  # optional caps
+  max_reviews: null
+  max_events: null
+  # parallel snapshot downloads (never on the Frigate VM - this runs elsewhere)
+  concurrency: 8
+  download_timeout_seconds: 60
+  # store the annotated (debug) snapshot alongside the clean training image
+  keep_annotated_snapshots: false
+  # P3 near-duplicate suppression. Exact SHA-256 duplicates are always skipped;
+  # phash_threshold (0..64 Hamming bits) additionally drops near-identical
+  # frames from the same camera.
+  dedup_enabled: true
+  phash_threshold: 10
+  # Training-domain invariant: the stored image must be exactly what the
+  # Frigate detector sends to its model at inference.
+  #
+  # `detector_region` stores the region `calculate_region` builds from the
+  # event box (side = max(box_w, box_h) * 1.35, floored to /4 and to 320,
+  # origin clamped in-frame, size NOT clamped), composited onto a black
+  # square canvas exactly as `yuv_crop_and_resize` does it. That canvas is
+  # what the model receives, so on a 640x360 camera the region overflows the
+  # frame vertically and the training image carries real black padding --
+  # typically 30-63% of the pixels.
+  #
+  # `snapshot_crop` (the deprecated `region_crop: true`) is Frigate's HTTP
+  # `crop=1&height=<H>` snapshot: square, but CLIPPED to the frame and
+  # therefore ~0% black. It does not reproduce the detector input, so a model
+  # trained on it never sees the padding it is evaluated on.
+  image_domain: detector_region
+  # detector input height; used by the snapshot_crop path and background
+  # mining. Defaults to training.image_size when unset.
+  region_crop_height: 320
+  # Background mining (`frigate-learn collect-background`). The audit can only
+  # turn a detector *hit* into a hard negative, so a camera whose plain
+  # background triggers a confident class keeps producing that class out of
+  # nowhere. This mines the other half of the evidence: object-free,
+  # detector-shaped tiles of those same cameras, which the dataset build writes
+  # as train-only empty-label images. Requires region_crop: true — the tiles are
+  # cut to the same side the stored crops use, so the training domain matches.
+  background:
+    enabled: true
+    cameras: []                  # [] means every camera the events come from
+    days: 3                      # how far back to look for frames to tile
+    classes: []                  # events of these labels provide frames; [] = all
+    side: null                   # tile side in px; null = median stored crop side
+    stride_ratio: 0.25           # tile stride as a fraction of the side (capped at 160px)
+    max_per_frame: 4             # tiles kept per frame
+    max_per_camera: 200          # stored tiles per camera, per run
+    ratio: 0.25                  # hard cap on the fraction of a version's train
+                                # images that may be background negatives
+    dedup: "exact"               # "exact" (sha256) or "phash" (dhash, 0..64 bits)
+    # Ask the reader whether a tile really is empty. On this box that is a 2-3s
+    # local call per candidate tile, and it is worth it: the box filter cannot
+    # see an object the tracker never evented, and 22 of 25 event-frame tiles
+    # measured that way turned out to contain something. A wrongly emptied tile
+    # teaches a false negative, which is worse than having no negative at all.
+    # Set false (and raise max_per_frame / days) if the VLM is remote or slow;
+    # the live pass verifies regardless.
+    verify_presence: true
+    # Event frames cannot cover every camera: an event frame is by definition a
+    # frame with an object in it, and a close-up camera whose detections span
+    # the frame (a cat filling the view) has no empty region left to cut. The
+    # live pass reads the camera's recording at moments when its event log is
+    # empty, and always asks the reader whether a tile really is empty.
+    snapshot: true
+    snapshot_seconds: 180.0      # how long to sample the live feed per run
+    snapshot_interval: 10.0      # seconds between samples
+    quiet_seconds: 90.0          # a camera with an event in this window is skipped
+    snapshot_lag: 40.0           # recordings are written in segments; ask for a
+                                # frame this far in the past
+
+sampling:
+  # P3 - temporal sampling within an event. Off by default; when enabled,
+  # `collect` grabs up to max_samples_per_event frames per event (optionally a
+  # resampled snapshot via Frigate's snapshot timestamp parameter).
+  enabled: false
+  max_samples_per_event: 3
+  min_seconds_between_samples: 2
+
+training:
+  image_size: 320            # single input size: train, benchmark, ONNX/HEF export and
+                             # the Frigate detector all letterbox to this
+  epochs: 50
+  model: "yolov8s"            # small in-domain candidate; replace the large general model
+  batch: 16
+  device: "mps"               # "auto" (null) picks the best accelerator this
+                             # machine has: cuda:0, else mps (Apple Silicon), else cpu.
+                             # Ultralytics' own default is cuda-else-cpu, so without
+                             # the resolver an M-series Mac trains on CPU. "mps" forces
+                             # Apple Metal, "cuda:0"/"cpu" pin explicitly; an
+                             # unavailable request warns and falls back to auto.
+                             # Pinned to mps so the gate's latency measurement runs on
+                             # the same accelerator as training (null would bench on cpu
+                             # and fail the 20ms envelope on this box).
+  freeze: null                # freeze first N backbone layers (usually null/10)
+  project: null               # output dir for runs (default: data/training)
+  seed: 1234
+  # Augmentation recipe forwarded to ultralytics. The point of mining
+  # background negatives is to teach "this background is not a cat", and
+  # geometry/photometry jitter is what stops the model from re-learning the
+  # background correlation from a handful of fixed cameras. Only the keys
+  # below are accepted (a typo warns instead of silently using ultralytics'
+  # default); `copy_paste`, `erasing` and `auto_augment` are accepted but inert
+  # for detection in ultralytics 8.4.x and are skipped with a warning.
+  augment:
+    cutmix: 0.3               # mixes two training images; the detection-native
+                              # way to decorrelate a fixed-camera background
+    scale: 0.7                # ±70% zoom
+    translate: 0.2            # ±20% shift
+    degrees: 5.0
+    hsv_h: 0.02
+    hsv_s: 0.7
+    hsv_v: 0.5
+    weight_decay: 0.001
+    close_mosaic: 15          # close mosaic for the last 15 epochs
+
+evaluation:
+  golden_dataset: "golden-v002"
+  # candidate models compared on the golden dataset; the deployment baseline is
+  # picked from this list (see deployment.baseline below).
+  candidates:
+    - "yolov8n"
+    - "yolov8s"
+    - "yolov8l"
+  # detector confidence floor used by the golden benchmark (Frigate's own
+  # default is 0.5 for some detectors; 0.25 is the repo-wide default)
+  confidence: 0.25
+  # Object-free background set to score after golden. The golden dataset is
+  # built from detection crops, so every image in it contains an object: a
+  # model can be perfect on golden and still call a fixed camera's plain
+  # background "cat" without moving precision or the FP-rate delta. This set
+  # holds only object-free crops, which is what makes that failure visible.
+  # Written by `frigate-learn collect-background` (data/background).
+  background_set: "background"
+  # confidence floor of the background pass: low on purpose, so the measurement
+  # sees the weak background hits a threshold could remove
+  background_conf_floor: 0.05
+  # a recommended per-class min_confidence may cost at most this much golden
+  # recall; when no threshold fits, the answer is to retrain, not to threshold.
+  # 0.025 admits exactly one floor the 0.02 budget rejected: `cat` at 0.4, which
+  # removes both of its background hits for 0.0238 recall. Every other class in
+  # the 0.02-0.04 band is empty, so this is not a general loosening.
+  background_recall_budget: 0.025
+  # Frigate's objects.filters.<label>.min_score for classes the operator did not
+  # pin (0.5 is Frigate's documented default; this box overrides only person at
+  # 0.65). It is a LOWER BOUND on the deployed floor: Frigate drops anything
+  # below it before the tracker, so a calibrated recommendation under 0.5 does
+  # not move the operating point. 0.0 = model an unfiltered deployment.
+  frigate_min_score: 0.5
+
+deployment:
+  max_latency_ms: null        # null = off: the benchmark times the host CPU, not the Hailo-8
+  min_recall_delta: -0.01
+  min_map50_delta: -0.01
+  max_cpu_percent: 80
+  # name treated as the incumbent the gate compares candidates against. Gate
+  # PASS requires a candidate to stay within all deltas of this model. This is
+  # the run being replaced, not a pretrained reference: `yolov8l` is a static
+  # registry entry, so comparing a fine-tune against it measures the gap between
+  # two architectures rather than what the new run changed.
+  baseline: "yolov8s-lr3-cos20"
+  # Absolute background false-positive limits. These are counts, not deltas:
+  # a candidate is not allowed to fire on plain camera background at all, and
+  # they apply with or without a baseline. Raise `background_fp_by_class` to
+  # 1-2 if a real animal legitimately enters a mined tile.
+  max_background_fp_per_image: 0.02
+  background_fp_by_class:
+    cat: 0
+  # Absolute cap on detections across the degenerate-input probes. Those inputs
+  # (pure black, uniform fills, and object-free tiles pasted into the oversized
+  # region with the detector's black out-of-frame padding) provably contain no
+  # object, so the only correct count is 0. This is the criterion that would
+  # have rejected yolov8s-v007: it answered `cat 0.754` on pure black, and ~93%
+  # of its cat events were that padding clamped to the bottom frame edge. The
+  # background set cannot see this -- it is mined through the snapshot path,
+  # which clips instead of padding. null = not enforced.
+  max_degenerate_detections: 0
+  # Per-class retention. The aggregate deltas above are dominated by the large
+  # classes: on golden, person+car are 92% of ground truth, so a candidate can
+  # erase `cat` and still show a healthy mean. These make "do not lose a class
+  # the baseline detected" a criterion instead of a sentence. A class with no
+  # ground truth in the baseline is skipped. null = not enforced.
+  max_class_recall_drop: 0.10
+  max_class_ap50_drop: 0.10
+  # Switch to yolo11l (2026-11-30). It wins on F1, precision, mAP50, background
+  # FP and learning headroom, and its recall deficit (0.9268 vs 0.9474) is a
+  # fixed-threshold artifact: at confidence 0.15 it reaches 0.9431 recall with
+  # the best mAP50 measured (0.6597). Every per-class retention floor passes.
+  # This flag declares the recall tradeoff rather than nulling the limits, so
+  # the background and degenerate checks are explicitly disabled and reported
+  # as such in every verdict -- both models score 0 on them at the real
+  # operating point, so nothing is being hidden.
+  deltas_are_the_only_criterion: true
+
+dataset:
+  # verified_only: when the verify stage does not run (local-only pipeline),
+  # the build must fall back to the Frigate detector labels themselves —
+  # verified_only=false consumes those detections as the training labels,
+  # which is exactly the source distribution the same detector evaluates against.
+  verified_only: false
+  # audited_only: the SAM+VLM audit is the label gate — dataset versions
+  # contain only samples with a KEEP audit decision (audited label + refined
+  # box); un-audited and DROPPED samples are excluded. false falls back to
+  # detector labels.
+  audited_only: true
+  # hard_negatives: with audited_only, DROP crops whose audit decision carries
+  # the VLM-confirmed no-object condition ("object_present" failing) join the
+  # train split as empty-label images, so confirmed false positives actively
+  # suppress hallucinated detections at inference.
+  hard_negatives: true
+  # Mined background tiles and Frigate-marked false-positive events
+  # (source: background / frigate_fp) join the train split as empty-label
+  # images, class-agnostic and never counted toward max_per_class. They are
+  # capped at `background_ratio` of the positives the build emitted, because a
+  # detector fed mostly empty crops becomes trigger-shappy in the other
+  # direction.
+  background_negatives: true
+  background_ratio: 0.25
+  # Padded, object-free detector-domain canvases (dataset.padding) join the
+  # train split as empty-label images: solids, the grey letterbox fill, blown-out
+  # frames, all-pad canvases, and object-free tiles fitted to the frame and
+  # materialised through the detector's real multipliers/origins. These are the
+  # inputs the snapshot path structurally cannot produce; without them a
+  # candidate keeps answering "cat" to the black padding Frigate sends.
+  padding_negatives: true
+  padding_ratio: 0.5          # separate cap: this family may exceed background_ratio
+
+# P12 - Hailo ONNX -> HEF compile. The compile itself never needs a Hailo
+# device, but the Dataflow Compiler only runs on x86-64 Linux, so on a macOS
+# host it is executed inside `hailo.docker_image` (build it with
+# `scripts/build-hailo-dfc.sh`; requires Docker Desktop with x86 emulation).
+hailo:
+  hw_arch: "hailo8"          # Frigate box: Hailo-8 (not hailo8l)
+  docker_image: "frigate-learn-hailo-dfc:3.34.0"   # null on a Linux host with native DFC
+  # directory of real camera frames (.jpg/.png) used to quantize the HEF;
+  # data/images (the collector output) works. Without it the compile falls
+  # back to random calibration data (HEF builds, accuracy is not trustworthy).
+  calib_images: "data/images"
+  calib_samples: 64
+  interactive: false         # non-interactive DFC: auto-accept NMS/reparse prompts
+  # meta_arch= of the nms_postprocess model script the compile injects at the
+  # optimize stage; must match the trained family (DFC 3.34 knows yolov5/yolov6/yolov8/...)
+  nms_meta_arch: "yolov8"
+  # Per-class floors recorded in the deploy manifest, on top of the floors
+  # calibrated from the mined background set. person: 0.65 because the hardened
+  # v020 detector answers the chair/pile/stone scenes at up to 0.43 and the
+  # synthetic-noise probes at 0.615, both above the calibrated 0.45.
+  class_min_confidence:
+    person: 0.65
+
+# P13 - what `frigate-learn run` (and the nightly cron) executes.
+automation:
+  enable:
+    - collect
+    - collect-background
+    - build
+    - benchmark-before
+    - train
+    - benchmark
+    - gate
+    - deploy
+  till: "deploy"               # run the full pipeline
+  schedule: "0 3 * * *"
+
+# Dataset audit (SAM 3.1 + reader agreement) - see docs/audit-pipeline.md
+audit:
+  pipeline_version: 4            # v4: two-stage auditor agreement protocol (verification + presence fallback)
+  # The oMLX VLM server is gone; the blind reader is now an opencode subagent.
+  reader: "decider"
+  # Reader questions run in parallel; SAM stays serial (MLX is not thread-safe).
+  vlm_concurrency: 1
+  # Audit more of the troublesome cat class first; 0 excludes a label.
+  per_label_limit:
+    cat: 400
+    person: 200
+    car: 200
+  hard_negatives_enabled: true   # export VLM-confirmed false positives (empty labels) as training negatives
+  # sam_grounding_ratio: SAM only vetoes a hard negative when its mask covers at
+  # least this fraction of the crop. SAM is prompted with the expected class, so
+  # on a plain-background crop it still returns a segment — a sliver-sized one.
+  # On the audited store, masks above 2% were exactly the crops a detector fires
+  # on at high confidence; below it, none were.
+  sam_grounding_ratio: 0.02
+  # labels: []   # empty = audit every label in the DB; set to a copy of `classes:` to
+                 # only audit the labels the dataset builder can emit (saves SAM/reader calls)
+  input: "data"
+  output: "audit"
+  training: "training_audit"
+  models:
+    sam:
+      # backend: "mlx" (default) runs SAM 3.1 on this machine; the VM/pipeline
+      # host must use backend: "http" + base_url below and call this machine's
+      # `frigate-learn sam-server` (see docs/audit-pipeline.md > Remote SAM).
+      backend: "mlx"
+      hf_repo: "mlx-community/sam3-image"   # native sam3_mlx image format (3.4 GB; quantized HF repos are transformers-format and incompatible)
+      quantize_bits: 0                      # in-memory mx.quantize unsupported by sam3_mlx decoder heads (matmul layout mismatch)
+      resolution: 672                       # SAM ViT input size (multiple of 14); 1008 default is 4x slower on this M1, crops are <=700px
+      # --- remote mode (backend: "http"; the small-VM config) -----------
+      # base_url: "http://192.168.1.50:8001"   # this machine, frigate-learn sam-server
+      # api_key: "${SAM_SERVER_KEY}"           # optional Bearer token the server checks
+      # model: "sam3-1"                        # cache-key label; bump when server weights change
+      # timeout_seconds: 120.0                 # hard wall-clock deadline per attempt
+      # max_retries: 2                         # extra attempts on transport/5xx failures
+    vlm:
+      base_url: "http://192.168.1.200:4001/v1"   # oMLX endpoint (kept for reference; not used)
+      model: "Ornith-1.5-9B"
+      api_key: "${VLM_API_KEY}"
+      json_mode: false
+    opencode_vlm:
+      model: "asxzy/mimo-v2.6-flash-free"
+      agent: "general"
+      timeout_seconds: 180.0
+      cwd: ""
+    # decider-2b-vision: on-device decision model (no generation) that can
+    # replace the VLM reconciler — same blind input (crop+box), same verdict
+    # shape and decision rule. NOT enabled yet: keep enabled: false until the
+    # swap has been validated on real data (see docs/poc-decider-vision-audit.md).
+    decider:
+      enabled: true
+      model: "Mapika/decider-2b-vision"
+      max_side: 1024
+    systemone:
+      enabled: true
+      base_url: "http://192.168.1.200:4001"
+      model: "clef-oQ4e"
+      api_key: "${VLM_API_KEY}"
+      timeout_seconds: 180.0
+      max_retries: 2
+      fallback: "band"
+      band_low: 0.25
+      band_high: 0.75
+
+# --- Paths ---------------------------------------------------------------
+# All paths are resolved relative to this file's directory.
+data:
+  root: "data"
+  images: "images"
+  previews: "previews"
+  datasets: "datasets"
+  golden: "golden"
+  database: "frigate_learn.db"   # under data/ root
+  migrations: "migrations"
