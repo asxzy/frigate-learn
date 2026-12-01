@@ -18,6 +18,9 @@ class AuditRunError(Exception):
     """Raised when the audit run cannot start (missing input, bad config)."""
 
 
+from .adapter import adapter_is_empty
+
+
 def build_adapter(input_path: Path, assume_crop: bool | None = None):
     """Build a DatasetAdapter from the input path.
 
@@ -113,7 +116,11 @@ def build_reconciler(audit):
     if audit.decider.enabled:
         from .decider import DeciderReconciler
 
-        return DeciderReconciler(model=audit.decider.model, max_side=audit.decider.max_side)
+        return DeciderReconciler(
+            model=audit.decider.model,
+            max_side=audit.decider.max_side,
+            device=audit.decider.device,
+        )
     from .vlm import build_reconciler as _build_reconciler
 
     def _vlm():
@@ -184,7 +191,7 @@ def run_audit(
         raise AuditRunError(f"input path does not exist: {in_path}")
 
     adapter = build_adapter(in_path, assume_crop=config.collection.assume_crop)
-    if len(adapter) == 0:
+    if adapter_is_empty(adapter):
         raise AuditRunError(
             f"no auditable objects in {in_path}: the adapter for "
             f"{type(adapter).__name__} yielded 0 samples. Check that "

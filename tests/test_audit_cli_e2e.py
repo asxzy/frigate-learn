@@ -835,3 +835,98 @@ def test_parent_config_before_the_subcommand_is_honoured(tmp_path, fake_vlm, mon
     assert result.exit_code == 0, result.output
     assert runner.invoke(cli, ["--config", str(cfg), "audit", "stats",
                                str(tmp_path / "out" / "audit")]).exit_code == 0
+
+
+class _UnloadTrackingSam:
+    """SAM stand-in that records whether the audit released it."""
+
+    model_key = "stub-sam:rect:1"
+    absent_classes = set()
+
+    def __init__(self, sink, **kwargs):
+        self.sink = sink
+
+    def predict(self, image, frigate_class, frigate_bbox):
+        from frigate_learn.audit.types import BoundingBox, Mask, SamResult
+        import numpy as np
+        self.sink.append("predict")
+        mask = Mask(np.ones((image.height, image.width), dtype=bool))
+        return SamResult(
+            class_name=frigate_class,
+            bbox=BoundingBox(0.3, 0.3, 0.55, 0.75),
+            mask=mask,
+            confidence=0.99,
+        )
+
+    def unload(self):
+        self.sink.append("unload")
+
+    def is_available(self):
+        return True
+
+
+class TestSamIsReleasedBeforeTheDeciderPhase:
+    """SAM must not be resident while the local decider runs.
+
+    SAM 3 (MLX) and decider-2b (4GB torch) page each other on a 16GB machine:
+    measured on one crop with both loaded, SAM took 10-30s against 3.1s alone
+    and each reader question 8-21s against 1.4s. Preparing every sample first
+    and then running every reader question lets the SAM model be dropped in
+    between. A remote reader keeps its weights in another process, so the
+    reload would buy nothing and must not happen.
+    """
+
+    def test_sam_is_unloaded_before_reader_phase(self, tmp_path, fake_vlm, monkeypatch):
+        scenario, base_url = fake_vlm
+        scenario.class_seq = ["person"]
+        events = []
+        monkeypatch.setattr(
+            "frigate_learn.audit.sam.MlxSam3Teacher",
+            lambda **kw: _UnloadTrackingSam(events, **kw),
+        )
+        dataset = _make_manifest_dataset(tmp_path / "dataset", [
+            {"id": "p1", "label": "person", "rows": 96, "cols": 128,
+             "box": [0.30, 0.30, 0.55, 0.75]},
+            {"id": "p2", "label": "person", "rows": 96, "cols": 128,
+             "box": [0.32, 0.28, 0.60, 0.72]},
+        ])
+        cfg = tmp_path / "config.yaml"
+        _write_config(
+            cfg,
+            input_dir=str(dataset),
+            output=str(tmp_path / "out" / "audit"),
+            training=str(tmp_path / "out" / "training"),
+            vlm_base=base_url,
+            extra="  reader: decider\n  models:\n    decider:\n      enabled: true\n",
+        )
+        result = _invoke(["run", "--config", str(cfg), "--stats-json"])
+        assert result.exit_code == 0, result.output
+
+        assert "unload" in events
+        first_reader = events.index("unload")
+        assert events[:first_reader].count("predict") == 2
+        assert "predict" not in events[first_reader:]
+
+    def test_remote_reader_keeps_sam_resident(self, tmp_path, fake_vlm, monkeypatch):
+        scenario, base_url = fake_vlm
+        scenario.class_seq = ["person"]
+        events = []
+        monkeypatch.setattr(
+            "frigate_learn.audit.sam.MlxSam3Teacher",
+            lambda **kw: _UnloadTrackingSam(events, **kw),
+        )
+        dataset = _make_manifest_dataset(tmp_path / "dataset", [
+            {"id": "p1", "label": "person", "rows": 96, "cols": 128,
+             "box": [0.30, 0.30, 0.55, 0.75]},
+        ])
+        cfg = tmp_path / "config.yaml"
+        _write_config(
+            cfg,
+            input_dir=str(dataset),
+            output=str(tmp_path / "out" / "audit"),
+            training=str(tmp_path / "out" / "training"),
+            vlm_base=base_url,
+        )
+        result = _invoke(["run", "--config", str(cfg), "--stats-json"])
+        assert result.exit_code == 0, result.output
+        assert "unload" not in events

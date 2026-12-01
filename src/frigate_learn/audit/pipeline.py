@@ -279,10 +279,32 @@ class AuditPipeline:
         self, objects: list, options: PipelineOptions, stats: AuditStats,
         processed_count: int, consecutive_vlm_errors: int,
     ) -> tuple[int, int]:
+        """Two phases, so SAM and the reader never hold memory together.
+
+        SAM 3 (MLX) and the decider (4GB torch) paged each other on a 16GB
+        machine: SAM ran 3.1s alone but 10-30s with the decider resident, and
+        each reader question went from 1.4s to 8-21s. Doing every SAM pass
+        first and then every reader pass lets `sam_teacher.unload()` release
+        the MLX model before the reader loads, at the cost of one reload.
+        """
+        plans: list[tuple] = []
         for obj in objects:
             stats.total += 1
             cs = stats.class_stats(obj.class_name)
-            outcome = self._process_object(obj, options, stats, cs)
+            plan = self._prepare_object(obj, options, stats, cs)
+            if plan.outcome is not None:
+                self._account_outcome(obj, plan.outcome, stats, cs, processed_count)
+                continue
+            plans.append((obj, cs, plan))
+
+        if plans and self._release_sam_between_phases(options):
+            unload = getattr(self.sam_teacher, "unload", None)
+            if callable(unload):
+                unload()
+
+        for obj, cs, plan in plans:
+            reader = self._reader_questions(plan)
+            outcome = self._finish_object(obj, plan, reader, options, stats, cs)
             self._account_outcome(obj, outcome, stats, cs, processed_count)
             if outcome in ("cached", "image_fail", "sam_only"):
                 continue
@@ -297,6 +319,17 @@ class AuditPipeline:
                     + str(obj.sample_id) + "; reader server down?"
                 )
         return processed_count, consecutive_vlm_errors
+
+    def _release_sam_between_phases(self, options: PipelineOptions) -> bool:
+        """Whether the reader phase runs without SAM resident.
+
+        Only the local decider competes for memory; a remote reader (oMLX VLM
+        server, opencode subagent) keeps model weights in another process, so
+        unloading SAM there would pay a reload for nothing.
+        """
+        if options.sam_only:
+            return False
+        return type(self.reconciler).__module__.endswith(".decider")
 
     def _run_parallel(
         self, objects: list, options: PipelineOptions, stats: AuditStats,

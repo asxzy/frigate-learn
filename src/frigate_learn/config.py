@@ -399,6 +399,7 @@ class AuditDeciderSettings:
     enabled: bool = False
     model: str = "Mapika/decider-2b-vision"
     max_side: int = 1024
+    device: str = "auto"
 
 
 @dataclass
@@ -810,6 +811,7 @@ def build_config(raw: dict[str, Any], base_dir: Path) -> AppConfig:
     cfg.audit.decider.max_side = int(
         _pop(au_dec, "max_side", cfg.audit.decider.max_side)
     )
+    cfg.audit.decider.device = str(_pop(au_dec, "device", cfg.audit.decider.device))
     au_so = _section(au_models, "systemone")
     cfg.audit.systemone.enabled = bool(
         _pop(au_so, "enabled", cfg.audit.systemone.enabled)

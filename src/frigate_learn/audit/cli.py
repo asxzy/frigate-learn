@@ -109,6 +109,7 @@ def run_cmd(
     if not in_path.exists():
         raise click.ClickException(f"Input path does not exist: {in_path}")
 
+    from .adapter import adapter_is_empty
     from .runner import (
         AuditRunError,
         build_adapter,
@@ -122,7 +123,7 @@ def run_cmd(
     except AuditRunError as exc:
         raise click.ClickException(str(exc)) from exc
 
-    if len(adapter) == 0:
+    if adapter_is_empty(adapter):
         raise click.ClickException(
             f"no auditable objects in {in_path}: the adapter for "
             f"{type(adapter).__name__} yielded 0 samples. Check that "

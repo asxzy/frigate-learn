@@ -258,3 +258,65 @@ def test_db_adapter_source_filter(tmp_path):
     assert [o.sample_id for o in frigate_only] == ["ann1"]
     assert [o.sample_id for o in vlm_only] == ["ann2"]
 
+
+
+def test_db_adapter_skips_a_truncated_pixel_stream(tmp_path):
+    """A file whose header is intact but whose pixels are cut must still skip.
+
+    The adapter only needs the size to convert a normalized box, so it reads
+    `Image.size` instead of decoding the whole image -- decoding every crop cost
+    40s across a full pass. That shortcut has a hole: a PNG truncated inside the
+    pixel stream opens fine and reports the right size, and only a decode step
+    notices. Without a cheap integrity check such a crop would enter the audit
+    as a valid object. `verify()` catches it for ~0ms.
+    """
+    images = tmp_path / "images"
+    good = images / "20240101" / "cam1" / "a.png"
+    good.parent.mkdir(parents=True)
+    Image.new("RGB", (256, 192), (10, 120, 200)).save(good, format="PNG")
+    payload = good.read_bytes()
+    bad = images / "20240101" / "cam1" / "truncated.png"
+    bad.write_bytes(payload[: len(payload) // 2])
+
+    with Image.open(bad) as probe:
+        assert probe.size == (256, 192)
+
+    db = _db(tmp_path, [
+        {"id": "a", "image_path": "images/20240101/cam1/a.png",
+         "frigate_label": "person", "frigate_x1": 0.1, "frigate_y1": 0.1,
+         "frigate_x2": 0.3, "frigate_y2": 0.3},
+        {"id": "bad", "image_path": "images/20240101/cam1/truncated.png",
+         "frigate_label": "car", "frigate_x1": 0.1, "frigate_y1": 0.1,
+         "frigate_x2": 0.3, "frigate_y2": 0.3},
+    ])
+    adapter = FrigateDatabaseAdapter(db, images_root=tmp_path)
+    objs = list(adapter.iter_objects())
+    assert [o.sample_id for o in objs] == ["a"]
+    assert adapter.skip_reasons.get("image_open_failed") == 1
+
+
+def test_is_empty_stops_at_the_first_object(tmp_path):
+    """The emptiness check must not walk the dataset.
+
+    `len() == 0` was used to reject an empty input, and it enumerates every
+    object: opening and integrity-checking 15 262 PNGs took ~6s of an 8.4s
+    run, before a single sample was audited. `is_empty` is the documented
+    check now and must not decode a crop to answer.
+    """
+    images = tmp_path / "images"
+    good = images / "20240101" / "cam1" / "a.png"
+    good.parent.mkdir(parents=True)
+    Image.new("RGB", (256, 192), (1, 2, 3)).save(good, format="PNG")
+    db = _db(tmp_path, [
+        {"id": "a", "image_path": "images/20240101/cam1/a.png",
+         "frigate_label": "person", "frigate_x1": 0.1, "frigate_y1": 0.1,
+         "frigate_x2": 0.3, "frigate_y2": 0.3},
+    ])
+    adapter = FrigateDatabaseAdapter(db, images_root=tmp_path)
+    assert adapter.is_empty() is False
+    assert adapter.skip_reasons == {}
+
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    db2 = _db(empty, [])
+    assert FrigateDatabaseAdapter(db2, images_root=empty).is_empty() is True

@@ -309,9 +309,9 @@ audit:
   vlm_concurrency: 1
   # Audit more of the troublesome cat class first; 0 excludes a label.
   per_label_limit:
-    cat: 400
-    person: 200
-    car: 200
+    cat: 1000
+    person: 6000
+    car: 4000
   hard_negatives_enabled: true   # export VLM-confirmed false positives (empty labels) as training negatives
   # sam_grounding_ratio: SAM only vetoes a hard negative when its mask covers at
   # least this fraction of the crop. SAM is prompted with the expected class, so

@@ -187,6 +187,26 @@ class MlxSam3Teacher:
         self._model = model
         self._processor = processor
 
+    def unload(self) -> None:
+        """Drop the loaded model so another large model can hold memory.
+
+        SAM 3 (MLX) and the decider (4GB torch) do not share this machine well.
+        Measured on one crop with both resident: SAM went from 3.1s alone to
+        10-30s, and each decider question from 1.4s to 8-21s, because 16GB of
+        unified memory cannot hold both without paging. The audit is two
+        phases -- SAM preparation, then reader questions -- so the model that
+        is not in use can be released. `_ensure_loaded` rebuilds it on the next
+        `predict`, so this trades a reload for not paging.
+        """
+        self._processor = None
+        self._model = None
+        try:
+            import mlx.core as mx
+
+            mx.clear_cache()
+        except Exception:
+            pass
+
     def predict(
         self,
         image: Image.Image,

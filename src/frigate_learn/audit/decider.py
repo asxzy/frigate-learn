@@ -58,11 +58,13 @@ class DeciderReconciler:
 
     model: str = "Mapika/decider-2b-vision"
     max_side: int = 1024
+    device: str = "auto"
     vlm_key: str = ""
 
     def __post_init__(self) -> None:
         if not self.vlm_key:
-            self.vlm_key = f"decider:{self.model}:{self.max_side}"
+            suffix = "" if self.device == "auto" else f":{self.device}"
+            self.vlm_key = f"decider:{self.model}:{self.max_side}{suffix}"
 
     def _prepare(self, image_path: str | Path):
         """Load + downscale the input image; raises on unreadable input."""
@@ -85,7 +87,9 @@ class DeciderReconciler:
         except Exception as exc:
             raise VlmTransportError(f"decider inference failed for {image_path}: {exc}") from exc
         try:
-            return _run(self.model, image, questions)
+            if self.device == "auto":
+                return _run(self.model, image, questions)
+            return _run(self.model, image, questions, device=self.device)
         except VlmResultError:
             raise
         except Exception as exc:
@@ -166,11 +170,11 @@ class DeciderReconciler:
         )
 
 
-def _run(model_repo: str, image, questions) -> list[list[float]]:
+def _run(model_repo: str, image, questions, device: str = "auto") -> list[list[float]]:
     """One forward pass for one image; returns slot probabilities."""
     import torch
 
-    model = _get_model(model_repo)
+    model = _get_model(model_repo, device)
     from decider.infer import Example, Q
 
     ex = Example(
@@ -187,10 +191,30 @@ def _run(model_repo: str, image, questions) -> list[list[float]]:
     ]
 
 
-def _get_model(model_repo: str):
-    """Load the vision decision model once per repo (thread-safe)."""
+def _resolve_device(device: str):
+    """Pick torch's device for the decider.
+
+    ``auto`` means MPS when available, matching the historical behaviour. A
+    caller forced here is not just an oddity: ``auto`` puts a 4GB torch model
+    on the same unified memory as SAM 3 (MLX), and on a 16GB machine the two
+    spend their time paging each other. Measured on one crop, SAM took 3.1s
+    alone and 10-30s with the decider resident, while the decider itself went
+    from 1.4s to 8-21s per question. ``cpu`` keeps the decider off the MLX
+    memory without unloading either model.
+    """
+    import torch
+
+    choice = (device or "auto").strip().lower()
+    if choice in ("auto", ""):
+        return torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+    return torch.device(choice)
+
+
+def _get_model(model_repo: str, device: str = "auto"):
+    """Load the vision decision model once per repo/device (thread-safe)."""
+    key = f"{model_repo}|{device}"
     with _LOCK:
-        cached = _LOADED.get(model_repo)
+        cached = _LOADED.get(key)
         if cached is not None:
             return cached
         import torch
@@ -199,9 +223,8 @@ def _get_model(model_repo: str):
         try:
             model = VisionDecisionModel(model_repo, grad_ckpt=False)
             model.eval()
-            if torch.backends.mps.is_available():
-                model.to("mps")
-            _LOADED[model_repo] = model
+            model.to(_resolve_device(device))
+            _LOADED[key] = model
             return model
         except Exception as exc:
             raise VlmTransportError(
