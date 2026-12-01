@@ -599,3 +599,90 @@ def test_export_repeat_is_idempotent_per_object(tmp_path):
     rows = [json.loads(l) for l in (positive / "provenance.jsonl").read_text().splitlines()]
     assert len(rows) == 1
 
+
+
+def test_rejudged_drop_removes_a_stale_positive_export(tmp_path):
+    """A sample re-judged as a false positive must lose its old positive rows.
+
+    Exports are keyed by sample id and written by whichever decision settled
+    last, but nothing removed the *other* copy. A sample accepted under an
+    earlier rule and re-judged DROP kept its `positive/` image and label, while
+    a DROP-then-KEEP left an empty-label file in `hard_negative/`. The dataset
+    then contained the same crop twice with contradictory labels -- one of them
+    teaching the detector that a real object is background.
+
+    This is not hypothetical: the decision fix that keeps a grounded object with
+    a sliver Frigate box re-judged `e5357d16` from DROP to KEEP, and its
+    empty-label hard negative from 2026-11-24 survived into `training_audit/`.
+    """
+    dataset = _make_dataset(tmp_path, n=1)
+    training = tmp_path / "training"
+
+    keep = _pipeline(dataset, sam=FakeSam(), vlm=FakeVlm(), hard_negatives_enabled=True)
+    keep.run()
+    positive_image = training / "positive" / "images" / "s0.jpg"
+    positive_label = training / "positive" / "labels" / "s0.txt"
+    assert positive_image.is_file()
+    assert positive_label.read_text().strip()
+
+    drop_sam = FakeSam(outcomes={"person": "fail"}, fail_kind="run")
+    drop = _pipeline(dataset, sam=drop_sam, vlm=FakeVlm(presence=False),
+                     hard_negatives_enabled=True, pipeline_version=2)
+    drop.run()
+
+    assert not positive_image.exists()
+    assert not positive_label.exists()
+    assert (training / "hard_negative" / "images" / "s0.jpg").is_file()
+
+
+def test_rejudged_keep_removes_a_stale_hard_negative(tmp_path):
+    """The same rule in the other direction: a KEEP must drop its old negative.
+
+    Matches the real defect -- a true object left with an empty label in
+    `hard_negative/` after the audit started keeping it.
+    """
+    dataset = _make_dataset(tmp_path, n=1)
+    training = tmp_path / "training"
+
+    drop_sam = FakeSam(outcomes={"person": "fail"}, fail_kind="run")
+    drop = _pipeline(dataset, sam=drop_sam, vlm=FakeVlm(presence=False),
+                     hard_negatives_enabled=True)
+    drop.run()
+    neg_image = training / "hard_negative" / "images" / "s0.jpg"
+    neg_label = training / "hard_negative" / "labels" / "s0.txt"
+    assert neg_image.is_file()
+
+    keep = _pipeline(dataset, sam=FakeSam(), vlm=FakeVlm(),
+                     hard_negatives_enabled=True, pipeline_version=2)
+    keep.run()
+
+    assert not neg_image.exists()
+    assert not neg_label.exists()
+    assert (training / "positive" / "images" / "s0.jpg").is_file()
+
+
+def test_a_frame_kept_for_another_object_is_never_a_hard_negative(tmp_path):
+    """One crop, two objects: a DROP for one must not blank the whole frame.
+
+    A crop image and its label file are shared by every accepted object in it.
+    Writing a hard negative for one rejected annotation would emit the same
+    pixels a second time under an empty label, so the detector learns that the
+    object still in the frame is background. The negative must be refused.
+    """
+    dataset = _make_dataset(tmp_path, n=2)
+    training = tmp_path / "training"
+    _pipeline(dataset, sam=FakeSam(), vlm=FakeVlm(), hard_negatives_enabled=True).run()
+
+    frame = tmp_path / "bare" / "images" / "img0.jpg"
+    frame.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (64, 64), (40, 90, 160)).save(frame)
+    from frigate_learn.audit.export import write_hard_negative
+    provenance = {"sample_id": "second-object", "source": {"sample_id": "s0"}}
+
+    assert write_hard_negative(
+        training, "second-object", Image.new("RGB", (64, 64), (40, 90, 160)),
+        provenance, frame_key="s0",
+    ) is None
+    assert not (training / "hard_negative" / "images" / "s0.jpg").exists()
+    assert (training / "positive" / "images" / "s0.jpg").is_file()
+    assert (training / "positive" / "labels" / "s0.txt").read_text().strip()

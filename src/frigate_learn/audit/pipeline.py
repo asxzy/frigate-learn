@@ -602,8 +602,8 @@ class AuditPipeline:
         if decision.reason == REASON_VERIFIED_FALSE_POSITIVE:
             stats.verified_false_positives += 1
         if self.hard_negatives_enabled and self._is_hard_negative(decision):
-            self._write_hard_negative(obj, plan.crop, provenance)
-            stats.hard_negatives_written += 1
+            if self._write_hard_negative(obj, plan.crop, provenance):
+                stats.hard_negatives_written += 1
         return "dropped"
 
     def _cached_vlm_stale(self, entry: dict) -> bool:
@@ -820,8 +820,13 @@ class AuditPipeline:
         obj: FrigateObject,
         crop: Image.Image,
         provenance: dict[str, Any],
-    ) -> None:
-        write_hard_negative(self.training_root, obj.sample_id, crop, provenance)
+    ) -> bool:
+        """Record a confirmed false positive; False when the frame stays positive."""
+        written = write_hard_negative(
+            self.training_root, obj.sample_id, crop, provenance,
+            frame_key=str(obj.extra.get("sample_id") or obj.sample_id),
+        )
+        return written is not None
 
     def _maybe_random_backgrounds(
         self,

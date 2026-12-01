@@ -47,6 +47,69 @@ def _append_jsonl(path: Path, record: dict[str, Any]) -> None:
         fh.write(json.dumps(record, sort_keys=True) + chr(10))
 
 
+def _read_provenance(path: Path) -> list[dict[str, Any]]:
+    if not path.is_file():
+        return []
+    rows: list[dict[str, Any]] = []
+    with path.open("r", encoding="utf-8") as fh:
+        for line in fh:
+            if not line.strip():
+                continue
+            try:
+                rows.append(json.loads(line))
+            except ValueError:
+                continue
+    return rows
+
+
+def frame_key_of(record: dict[str, Any], fallback: str = "") -> str:
+    """The frame an export record belongs to.
+
+    A crop carries one image and one label file shared by every accepted
+    object in it, so the export identity is the *frame*, not the object. The
+    adapter stores it as ``source.sample_id``; object-level identities live in
+    ``sample_id`` and differ when a frame has several annotations.
+    """
+    source = record.get("source")
+    if isinstance(source, dict):
+        value = source.get("sample_id")
+        if value:
+            return str(value)
+    return fallback
+
+
+def _rewrite_provenance(
+    path: Path,
+    *,
+    sample_ids: set[str] | None = None,
+    frame_key: str | None = None,
+) -> int:
+    """Drop provenance rows, rewritten in place; returns the number removed."""
+    if not path.is_file():
+        return 0
+    kept: list[str] = []
+    dropped = 0
+    for record in _read_provenance(path):
+        if sample_ids and str(record.get("sample_id")) in sample_ids:
+            dropped += 1
+            continue
+        if frame_key and frame_key_of(record) == frame_key:
+            dropped += 1
+            continue
+        kept.append(json.dumps(record, sort_keys=True))
+    if dropped:
+        _write_lines(path, kept)
+    return dropped
+
+
+def _discard_negative_export(training_root: Path, frame_key: str) -> None:
+    """Remove an earlier hard-negative copy of a frame now accepted."""
+    negative = training_root / "hard_negative"
+    (negative / "images" / f"{frame_key}.jpg").unlink(missing_ok=True)
+    (negative / "labels" / f"{frame_key}.txt").unlink(missing_ok=True)
+    _rewrite_provenance(negative / "provenance.jsonl", frame_key=frame_key)
+
+
 def write_classes(training_root: Path, ontology: list[str]) -> Path:
     """Frigate vocabulary as classes.txt (one name per line, id = line index)."""
     path = training_root / "classes.txt"
@@ -91,6 +154,7 @@ def write_positive_sample(
     (positive / "labels").mkdir(parents=True, exist_ok=True)
     (positive / "masks").mkdir(parents=True, exist_ok=True)
     key = frame_key or sample_id
+    _discard_negative_export(training_root, key)
     crop.convert("RGB").save(positive / "images" / f"{key}.jpg", quality=92)
     width, height = crop.size
     line = yolo_label_line(class_id, sam_result.bbox, width, height)
@@ -123,6 +187,30 @@ def _provenance_has_object(path: Path, sample_id: str) -> bool:
     return False
 
 
+def _discard_positive_export(training_root: Path, sample_id: str, frame_key: str) -> bool:
+    """Remove a frame's positive copy; returns True when it was removed.
+
+    One crop is one image and one label file shared by every accepted object,
+    so an earlier positive can only be withdrawn when this object was its last
+    accepted occupant. A frame that still carries another accepted object stays
+    positive: the crop demonstrably holds something, and the caller must not
+    record it as background.
+    """
+    positive = training_root / "positive"
+    path = positive / "provenance.jsonl"
+    rows = _read_provenance(path)
+    frame_rows = [r for r in rows if frame_key_of(r, str(r.get("sample_id", ""))) == frame_key]
+    if not frame_rows:
+        return False
+    if [r for r in frame_rows if str(r.get("sample_id")) != sample_id]:
+        return False
+    (positive / "images" / f"{frame_key}.jpg").unlink(missing_ok=True)
+    (positive / "labels" / f"{frame_key}.txt").unlink(missing_ok=True)
+    (positive / "masks" / f"{sample_id}.png").unlink(missing_ok=True)
+    _rewrite_provenance(path, sample_ids={sample_id})
+    return True
+
+
 def write_hard_negative(
     training_root: Path,
     sample_id: str,
@@ -130,13 +218,26 @@ def write_hard_negative(
     provenance: dict[str, Any],
     *,
     kind: str = "hard_negative",
-) -> Path:
-    """Write a negative sample (empty label); returns the labels path."""
+    frame_key: str | None = None,
+) -> Path | None:
+    """Write a negative sample (empty label); returns the labels path.
+
+    Returns ``None`` when the crop still carries another accepted object: that
+    frame is positive for the other object, so recording the same image with an
+    empty label would teach the detector that a real object is background.
+    Writing a negative also withdraws this object's earlier positive copy, which
+    is stale once the audit rejects it.
+    """
+    key = frame_key or sample_id
+    if not _discard_positive_export(training_root, sample_id, key):
+        positive_rows = _read_provenance(training_root / "positive" / "provenance.jsonl")
+        if any(frame_key_of(r, str(r.get("sample_id", ""))) == key for r in positive_rows):
+            return None
     negative = training_root / "hard_negative"
     (negative / "images").mkdir(parents=True, exist_ok=True)
     (negative / "labels").mkdir(parents=True, exist_ok=True)
-    crop.convert("RGB").save(negative / "images" / f"{sample_id}.jpg", quality=92)
-    labels_path = negative / "labels" / f"{sample_id}.txt"
+    crop.convert("RGB").save(negative / "images" / f"{key}.jpg", quality=92)
+    labels_path = negative / "labels" / f"{key}.txt"
     _write_lines(labels_path, [])
     record = dict(provenance)
     record["kind"] = kind
