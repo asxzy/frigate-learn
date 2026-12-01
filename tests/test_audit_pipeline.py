@@ -686,3 +686,74 @@ def test_a_frame_kept_for_another_object_is_never_a_hard_negative(tmp_path):
     assert not (training / "hard_negative" / "images" / "s0.jpg").exists()
     assert (training / "positive" / "images" / "s0.jpg").is_file()
     assert (training / "positive" / "labels" / "s0.txt").read_text().strip()
+
+
+def test_reconcile_withdraws_exports_a_rule_change_rejected(tmp_path):
+    """Resume never re-visits a settled sample, so stale exports must be swept.
+
+    A re-judged DROP keeps its positive export and a re-judged KEEP keeps its
+    empty-label negative, because writes only happen where a decision is
+    settled. In the live audit that left 305 positives whose decision was a
+    `presence_confirmed` DROP and one dismissed KEEP still marked background.
+    """
+    from frigate_learn.audit.export import reconcile_exports
+
+    training = tmp_path / "training"
+    audit = tmp_path / "audit"
+
+    def export(group, frame, status):
+        (training / group / "images").mkdir(parents=True, exist_ok=True)
+        (training / group / "labels").mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (8, 8)).save(training / group / "images" / f"{frame}.jpg")
+        label = "" if group == "hard_negative" else "0 .5 .5 .2 .2" + chr(10)
+        (training / group / "labels" / f"{frame}.txt").write_text(label)
+        (audit / frame).mkdir(parents=True, exist_ok=True)
+        if status is not None:
+            (audit / frame / "decision.json").write_text(
+                json.dumps({"decision": {"status": status}})
+            )
+        with (training / group / "provenance.jsonl").open("a") as fh:
+            fh.write(json.dumps({"sample_id": frame, "source": {"sample_id": frame}}) + chr(10))
+
+    export("positive", "kept", "KEEP")
+    export("positive", "rejected", "DROP")
+    export("positive", "undecided", None)
+    export("hard_negative", "true_negative", "DROP")
+    export("hard_negative", "now_kept", "KEEP")
+
+    removed = reconcile_exports(training, audit)
+
+    assert removed == {"positive": 2, "hard_negative": 0, "kept_negative": 1}
+    assert sorted(p.stem for p in (training / "positive" / "images").glob("*.jpg")) == ["kept"]
+    assert sorted(p.stem for p in (training / "hard_negative" / "images").glob("*.jpg")) == [
+        "true_negative"
+    ]
+    assert not (training / "positive" / "labels" / "rejected.txt").exists()
+    assert [json.loads(l)["sample_id"] for l in
+            (training / "positive" / "provenance.jsonl").read_text().splitlines()] == ["kept"]
+
+
+def test_a_rejected_frame_is_not_made_a_negative_by_reconciliation(tmp_path):
+    """Withdrawing a positive must not turn a presence-confirmed DROP into a negative.
+
+    Most rejected samples are `presence_confirmed`: the crop holds something,
+    just not what Frigate claimed. Emitting those as empty-label images would
+    teach the detector that real objects are background.
+    """
+    from frigate_learn.audit.export import reconcile_exports
+
+    training = tmp_path / "training"
+    audit = tmp_path / "audit"
+    (training / "positive" / "images").mkdir(parents=True)
+    (training / "positive" / "labels").mkdir(parents=True)
+    Image.new("RGB", (8, 8)).save(training / "positive" / "images" / "pc.jpg")
+    (training / "positive" / "labels" / "pc.txt").write_text("0 .5 .5 .2 .2" + chr(10))
+    (audit / "pc").mkdir(parents=True)
+    (audit / "pc" / "decision.json").write_text(
+        json.dumps({"decision": {"status": "DROP", "failing_conditions": ["presence_confirmed"]}})
+    )
+
+    reconcile_exports(training, audit)
+
+    assert not (training / "positive" / "images" / "pc.jpg").exists()
+    assert not (training / "hard_negative" / "images" / "pc.jpg").exists()

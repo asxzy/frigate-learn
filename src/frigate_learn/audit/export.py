@@ -25,6 +25,7 @@ from typing import Any
 
 from PIL import Image
 
+from .. import logutil
 from .types import (
     BoundingBox,
     Decision,
@@ -245,6 +246,54 @@ def write_hard_negative(
     return labels_path
 
 
+def reconcile_exports(training_root: Path, audit_root: Path) -> dict[str, int]:
+    """Withdraw exports whose audit decision no longer supports them.
+
+    Export writes happen only on the path that settles a decision. ``--resume``
+    reuses cached finals and skips writes entirely, so a rule change that
+    re-judges an already-audited sample leaves its old export in place
+    indefinitely: 305 positive images kept a ``presence_confirmed`` DROP, and a
+    re-judged KEEP kept an empty-label hard negative. Nothing removed them,
+    because no code path ever re-visits a settled sample.
+
+    A frame is withdrawn when its decision is missing or is a DROP. Rejected
+    samples never contribute a negative here -- most are ``presence_confirmed``
+    (the crop holds something, just not what Frigate claimed), which is
+    deliberately *not* background evidence.
+    """
+    removed = {"positive": 0, "hard_negative": 0, "kept_negative": 0}
+    for group in ("positive", "hard_negative"):
+        images = training_root / group / "images"
+        if not images.is_dir():
+            continue
+        want_keep = group == "positive"
+        for image in sorted(images.glob("*.jpg")):
+            frame = image.stem
+            decision_path = audit_root / frame / "decision.json"
+            status = None
+            if decision_path.is_file():
+                try:
+                    with decision_path.open(encoding="utf-8") as fh:
+                        status = (json.load(fh) or {}).get("decision", {}).get("status")
+                except ValueError:
+                    status = None
+            if (status == "KEEP") == want_keep:
+                continue
+            image.unlink(missing_ok=True)
+            (training_root / group / "labels" / f"{frame}.txt").unlink(missing_ok=True)
+            _rewrite_provenance(
+                training_root / group / "provenance.jsonl", frame_key=frame
+            )
+            removed["positive" if want_keep else "kept_negative"] += 1
+    if removed["positive"] or removed["kept_negative"]:
+        logutil.info(
+            "export reconciliation",
+            stale_positive_removed=removed["positive"],
+            stale_negative_removed=removed["kept_negative"],
+        )
+    return removed
+
+
 def sample_background_negative_box(
     image_width: int,
     image_height: int,
@@ -334,6 +383,8 @@ def build_provenance(
 
 __all__ = [
     "build_provenance",
+    "frame_key_of",
+    "reconcile_exports",
     "sample_background_negative_box",
     "write_classes",
     "write_hard_negative",

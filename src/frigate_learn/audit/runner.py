@@ -236,7 +236,12 @@ def run_audit(
     )
 
     stats = pipeline.run(options)
-    return stats.as_dict()
+    from .export import reconcile_exports
+
+    reconciled = reconcile_exports(trn_path, out_path)
+    result = stats.as_dict()
+    result["exports_reconciled"] = reconciled
+    return result
 
 
 __all__ = [
