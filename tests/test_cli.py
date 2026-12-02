@@ -480,3 +480,54 @@ def test_gate_uses_the_configured_baseline(dbenv, monkeypatch, tmp_path):
     assert result.exit_code == 0, result.output
     assert "[FAIL] challenger" in result.output
     assert "mAP50 regressed" in result.output
+
+
+def test_gate_fails_when_the_configured_baseline_is_missing(dbenv, monkeypatch, tmp_path):
+    """A configured baseline that is absent from the results must fail, not pass.
+
+    `gate` reads `deployment.baseline` and looks it up in benchmark-results.json.
+    When the incumbent had been dropped from that file -- a re-benchmark of only
+    the new candidates rewrites it -- every candidate compared against nothing
+    and passed with "no baseline: metric deltas skipped". Observed for real: the
+    gate called `yolo11l-v023ss-lr3-cos20` a PASS after it had failed the same
+    comparison minutes earlier.
+
+    The absolute background and degenerate criteria still run, so this is not an
+    "unmeasured means fail everything" rule: it is that a verdict which skipped
+    the regression test cannot be reported as a pass.
+    """
+    from frigate_learn.evaluation.benchmark import CandidateResult, results_to_json
+    from frigate_learn.evaluation.metrics import DetectionMetrics
+
+    def _res(name, map50):
+        return CandidateResult(
+            name=name,
+            metrics=DetectionMetrics(
+                precision=0.7, recall=0.9, f1=0.7, map50=map50, map50_95=0.45,
+                small_object_recall=0.1, false_positive_rate=0.33, latency_ms=10.0,
+            ),
+            version="golden-v002",
+            kind="golden",
+        )
+
+    results_path = tmp_path / "benchmark-results.json"
+    results_to_json([_res("challenger", 0.6347)], results_path)
+
+    cfg = tmp_path / "cfg.yaml"
+    make_config_file(
+        cfg,
+        CONFIG_BODY
+        + "deployment:\n"
+        + "  baseline: incumbent\n"
+        + "  min_map50_delta: -0.01\n"
+        + "  min_recall_delta: -0.01\n"
+        + "  deltas_are_the_only_criterion: true\n",
+    )
+    result = CliRunner().invoke(
+        cli,
+        ["--config", str(cfg), "gate", "--results", str(results_path)],
+        env={**dbenv, "FRIGATE_LEARN_CONFIG": str(cfg)},
+    )
+    assert result.exit_code == 0, result.output
+    assert "[FAIL] challenger" in result.output
+    assert "configured baseline 'incumbent' is missing" in result.output

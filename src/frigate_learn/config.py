@@ -307,7 +307,7 @@ class DeploymentSettings:
     # detection is a defect. Switching on a recall tradeoff therefore has to say
     # so explicitly instead of nulling every limit until the gate passes.
     deltas_are_the_only_criterion: bool = False
-    baseline: str = "yolov8l"        # candidate name treated as the deployment baseline
+    baseline: str | None = None  # candidate name treated as the deployment baseline
 
 
 @dataclass

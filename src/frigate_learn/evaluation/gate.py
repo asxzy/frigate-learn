@@ -588,6 +588,13 @@ def evaluate_gate(
 
     if baseline is None:
         reasons.append("no baseline: metric deltas skipped")
+        if limits.baseline is not None:
+            reasons.append(
+                f"configured baseline {limits.baseline!r} is missing from the results: "
+                "the deltas cannot be measured, so this verdict says nothing about "
+                "regression -- benchmark the baseline and re-run"
+            )
+            ok = False
     elif candidate.metrics.metrics_schema != baseline.metrics.metrics_schema:
         reasons.append(
             f"baseline metrics schema {baseline.metrics.metrics_schema} != candidate "
